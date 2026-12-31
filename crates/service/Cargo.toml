@@ -12,7 +12,6 @@ raventree-types.workspace = true
 raventree-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tiny_http = "0.12"
 
 [dev-dependencies]
 raventree-client.workspace = true

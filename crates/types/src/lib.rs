@@ -16,12 +16,20 @@ use uuid::Uuid;
 /// Why a value was refused by its constructor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invalid {
-    OutOfRange { what: &'static str, min: u64, max: u64 },
-    PayloadTooLarge { bytes: usize },
+    OutOfRange {
+        what: &'static str,
+        min: u64,
+        max: u64,
+    },
+    PayloadTooLarge {
+        bytes: usize,
+    },
     /// Deeper than [`MAX_JSON_DEPTH`], or a number that would not survive the trip unchanged.
     PayloadShape(&'static str),
     TimestampOutOfRange,
-    TooManyFollowUps { count: usize },
+    TooManyFollowUps {
+        count: usize,
+    },
     Hex,
 }
 

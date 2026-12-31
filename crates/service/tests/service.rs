@@ -140,3 +140,52 @@ fn the_service_refuses_what_it_should() {
     assert!(rig.raw("GET /v1/nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 404"));
     assert!(rig.raw("GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 200"));
 }
+
+#[test]
+fn clients_that_hang_cannot_take_the_service_with_them() {
+    let rig = Rig::start(); // four database threads
+                            // Many more half-sent requests than there are threads: each promises a body and sends none.
+    let hung: Vec<_> = (0..40)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(&rig.addr).unwrap();
+            s.write_all(b"POST /v1/lookup HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n{").unwrap();
+            s
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    assert!(rig.raw("GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 200"));
+    assert!(started.elapsed() < Duration::from_secs(2), "health took {:?} with hung clients", started.elapsed());
+    drop(hung);
+}
+
+#[test]
+fn what_goes_in_comes_out_or_is_refused_at_the_door() {
+    let rig = Rig::start();
+    let c = rig.client();
+    let a = c.issue("test-admin-token", None).unwrap();
+    let send = |data: serde_json::Value| {
+        let body = json!({"id": TaskId::random(), "address": a.address, "start": "now", "lifetime": 60, "expiry_address": a.address, "data": data, "receipt": Receipt::random()}).to_string();
+        rig.raw(&format!("POST /v1/send HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
+    };
+    let nested = |n: usize| serde_json::from_str::<serde_json::Value>(&format!("{}{}", "[".repeat(n), "]".repeat(n))).unwrap();
+    // As deep as allowed: sent, and then it can be claimed (the answer wraps it in more levels).
+    assert!(send(nested(MAX_JSON_DEPTH)).starts_with("HTTP/1.1 200"));
+    let claim = ClaimReq { address: a.address, secret: a.secret.clone(), lease: Lease::new(30).unwrap() };
+    assert!(matches!(c.claim(&claim).unwrap(), ClaimResult::Claimed { .. }));
+    // One level deeper, a number that would be rounded, a number that would swell: refused.
+    assert!(send(nested(MAX_JSON_DEPTH + 1)).starts_with("HTTP/1.1 400"));
+    assert!(send(serde_json::from_str("12345678901234567890123").unwrap()).starts_with("HTTP/1.1 400"));
+    assert!(send(serde_json::from_str("[1e300]").unwrap()).starts_with("HTTP/1.1 400"));
+}
+
+#[test]
+fn requests_that_could_be_read_two_ways_are_refused() {
+    let rig = Rig::start();
+    let chunked = "POST /v1/lookup HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /v1/health HTTP/1.1\r\n\r\n";
+    let twice = "POST /v1/lookup HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 40\r\n\r\n{}";
+    for bad in [chunked, twice] {
+        let answer = rig.raw(bad);
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert_eq!(answer.matches("HTTP/1.1").count(), 1, "one answer per connection: {answer}");
+    }
+}

@@ -111,7 +111,10 @@ fn send_is_refused_loudly_and_repeats_are_harmless() {
     assert_eq!(s.send(&task(a, a, past, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::AlreadyExpired });
     // The store's own address is not for senders, and may not be named to be told of an expiry.
     s.issue(Address::DEAD_LETTER, &Secret::random()).unwrap();
-    assert_eq!(s.send(&task(Address::DEAD_LETTER, a, Start::Now, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::UnknownAddress });
+    assert_eq!(
+        s.send(&task(Address::DEAD_LETTER, a, Start::Now, 60)).unwrap(),
+        SendResult::Refused { reason: SendRefusal::UnknownAddress }
+    );
     assert_eq!(
         s.send(&task(a, Address::DEAD_LETTER, Start::Now, 60)).unwrap(),
         SendResult::Refused { reason: SendRefusal::UnknownExpiryAddress }
