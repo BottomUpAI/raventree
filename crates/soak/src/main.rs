@@ -21,10 +21,7 @@ impl Opts {
         let mut m = HashMap::new();
         let mut it = args.into_iter().peekable();
         while let Some(a) = it.next() {
-            let key = a
-                .strip_prefix("--")
-                .unwrap_or_else(|| die(&format!("unexpected argument {a}")))
-                .to_string();
+            let key = a.strip_prefix("--").unwrap_or_else(|| die(&format!("unexpected argument {a}"))).to_string();
             let value = match it.peek() {
                 Some(v) if !v.starts_with("--") => it.next().unwrap(),
                 _ => String::new(),
@@ -49,9 +46,7 @@ impl Opts {
         self.0.contains_key(k)
     }
     pub fn list(&self, k: &str) -> Vec<String> {
-        self.str(k)
-            .map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect())
-            .unwrap_or_default()
+        self.str(k).map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
     }
 }
 

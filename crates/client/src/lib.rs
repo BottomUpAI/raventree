@@ -41,11 +41,7 @@ impl Client {
     /// `services` are `host:port` strings.
     pub fn new(services: Vec<String>, timeout: Duration) -> Client {
         assert!(!services.is_empty(), "a client needs at least one service");
-        Client {
-            services,
-            timeout,
-            next: AtomicUsize::new(0),
-        }
+        Client { services, timeout, next: AtomicUsize::new(0) }
     }
 
     pub fn send(&self, t: &NewTask) -> Result<SendResult, Error> {
@@ -114,22 +110,13 @@ impl Client {
         let mut raw = Vec::new();
         s.read_to_end(&mut raw)?;
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| bad("answer cut short"))?;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| bad("answer cut short"))?;
         let head = String::from_utf8_lossy(&raw[..split]).to_string();
-        let code: u16 = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| bad("no status"))?;
+        let code: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| bad("no status"))?;
         let want: usize = head
             .lines()
             .find_map(|l| {
-                l.split_once(':')
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.trim().parse().ok())
+                l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())
             })
             .ok_or_else(|| bad("no content-length"))?;
         let payload = raw[split + 4..].to_vec();

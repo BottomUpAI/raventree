@@ -48,10 +48,7 @@ fn phase(threads: usize, total: u64, f: &(dyn Fn(usize, u64) + Sync)) -> f64 {
 
 fn fresh_db(pg: &str) -> String {
     let name = format!("rv_bench_{}", TaskId::random().uuid().simple());
-    Pg::connect(&format!("{pg} dbname=postgres"), NoTls)
-        .unwrap()
-        .batch_execute(&format!("create database {name}"))
-        .unwrap();
+    Pg::connect(&format!("{pg} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {name}")).unwrap();
     let params = format!("{pg} dbname={name}");
     install(&params, SCHEMA).unwrap();
     params
@@ -96,11 +93,7 @@ fn store_run(params: &str, n: u64, threads: usize) -> serde_json::Value {
     });
     let claimed: Mutex<Vec<(TaskId, Attempt)>> = Mutex::new(Vec::with_capacity(n as usize));
     let claim = phase(threads, n, &|t, _| {
-        let req = ClaimReq {
-            address: su.work,
-            secret: su.work_secret.clone(),
-            lease: Lease::new(600).unwrap(),
-        };
+        let req = ClaimReq { address: su.work, secret: su.work_secret.clone(), lease: Lease::new(600).unwrap() };
         match stores[t].lock().unwrap().claim(&req).unwrap() {
             ClaimResult::Claimed { task } => claimed.lock().unwrap().push((task.id, task.attempt)),
             other => panic!("expected a claim, got {other:?}"),
@@ -160,18 +153,11 @@ fn http_run(params: &str, n: u64, threads: usize, k: usize) -> serde_json::Value
         }
     };
     let send = phase(threads, n, &|_, _| {
-        assert!(matches!(
-            c.send(&new_task(work.address, expiry.address)).unwrap(),
-            SendResult::Accepted { .. }
-        ));
+        assert!(matches!(c.send(&new_task(work.address, expiry.address)).unwrap(), SendResult::Accepted { .. }));
     });
     let claimed: Mutex<Vec<(TaskId, Attempt)>> = Mutex::new(vec![]);
     let claim = phase(threads, n, &|_, _| {
-        let req = ClaimReq {
-            address: work.address,
-            secret: work.secret.clone(),
-            lease: Lease::new(600).unwrap(),
-        };
+        let req = ClaimReq { address: work.address, secret: work.secret.clone(), lease: Lease::new(600).unwrap() };
         match c.claim(&req).unwrap() {
             ClaimResult::Claimed { task } => claimed.lock().unwrap().push((task.id, task.attempt)),
             other => panic!("expected a claim, got {other:?}"),
@@ -216,11 +202,7 @@ fn million(params: &str, threads: usize) -> serde_json::Value {
     let full = sizes(&mut sql);
     // One claim at a time, with a million tasks waiting: how long does a claim take?
     let mut lat = vec![];
-    let req = ClaimReq {
-        address: su.work,
-        secret: su.work_secret.clone(),
-        lease: Lease::new(3600).unwrap(),
-    };
+    let req = ClaimReq { address: su.work, secret: su.work_secret.clone(), lease: Lease::new(3600).unwrap() };
     let mut held: Vec<(TaskId, Attempt)> = vec![];
     for _ in 0..2000 {
         let t = Instant::now();
@@ -287,11 +269,7 @@ pub fn run(o: &Opts) -> i32 {
     let pg = o.req("pg").to_string();
     let threads: usize = o.num("threads", 16);
     let params = fresh_db(&pg);
-    let version: String = Pg::connect(&params, NoTls)
-        .unwrap()
-        .query_one("select version()", &[])
-        .unwrap()
-        .get(0);
+    let version: String = Pg::connect(&params, NoTls).unwrap().query_one("select version()", &[]).unwrap().get(0);
     let settings: Vec<(String, String)> = Pg::connect(&params, NoTls)
         .unwrap()
         .query("select name, setting from pg_settings where name in ('shared_buffers','synchronous_commit','fsync','max_connections','wal_level')", &[])

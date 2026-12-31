@@ -54,8 +54,15 @@ impl Ledger {
             self.violations.push(text);
         }
     }
-    pub fn sent(&mut self, id: TaskId, s: Sent) {
-        self.sent.entry(id).or_insert(s);
+    /// Returns whether this is the first time the id was recorded.
+    pub fn sent(&mut self, id: TaskId, s: Sent) -> bool {
+        match self.sent.entry(id) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(s);
+                true
+            }
+            _ => false,
+        }
     }
     pub fn claimed(&mut self, id: TaskId, c: Claim) {
         self.claims.entry(id).or_default().push(c);
@@ -74,13 +81,7 @@ impl Ledger {
         }
     }
     pub fn answered(&mut self, id: TaskId, attempt: u32, what: &'static str, asked: i64, accepted: bool) {
-        self.answers.push(Answer {
-            id,
-            attempt,
-            what,
-            asked,
-            accepted,
-        });
+        self.answers.push(Answer { id, attempt, what, asked, accepted });
     }
     pub fn finished(&mut self, id: TaskId, attempt: u32, first: bool, got: i64) {
         self.finishes.entry(id).or_default().push((attempt, first, got));
@@ -129,10 +130,7 @@ impl Ledger {
             let claims = self.claims.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
             for c in claims {
                 if c.got < s.not_before - EPS || c.got < c.not_before - EPS {
-                    say(format!(
-                        "{id}: handed out {} ms before its start",
-                        (s.not_before.max(c.not_before) - c.got) / 1000
-                    ));
+                    say(format!("{id}: handed out {} ms before its start", (s.not_before.max(c.not_before) - c.got) / 1000));
                 }
                 if let Some(f) = fin {
                     if f.iter().any(|x| c.asked > x.2 + EPS) {
@@ -162,12 +160,7 @@ impl Ledger {
             }
             if let Some(c) = self.claims.get(&a.id).and_then(|v| v.iter().find(|c| c.attempt == a.attempt)) {
                 if !c.uncertain && a.asked > c.lease_end + EPS {
-                    say(format!(
-                        "{}: a {} asked {} ms after its lease ended was accepted",
-                        a.id,
-                        a.what,
-                        (a.asked - c.lease_end) / 1000
-                    ));
+                    say(format!("{}: a {} asked {} ms after its lease ended was accepted", a.id, a.what, (a.asked - c.lease_end) / 1000));
                 }
             }
         }
@@ -183,10 +176,7 @@ impl Ledger {
         }
         let sent = self.sent.len() as u64;
         if sent != finished + expired {
-            say(format!(
-                "sent {sent} but finished {finished} + expired {expired} = {}",
-                finished + expired
-            ));
+            say(format!("sent {sent} but finished {finished} + expired {expired} = {}", finished + expired));
         }
         bad
     }

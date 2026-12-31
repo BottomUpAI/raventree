@@ -59,12 +59,7 @@ fn task(to: Address, expiry: Address, start: Start, lifetime: u32) -> NewTask {
 }
 
 fn claim(s: &mut Store, a: Address, k: &Secret, lease: u32) -> ClaimResult {
-    s.claim(&ClaimReq {
-        address: a,
-        secret: k.clone(),
-        lease: Lease::new(lease).unwrap(),
-    })
-    .unwrap()
+    s.claim(&ClaimReq { address: a, secret: k.clone(), lease: Lease::new(lease).unwrap() }).unwrap()
 }
 
 fn claimed(r: ClaimResult) -> WorkerTask {
@@ -87,11 +82,7 @@ fn finish(s: &mut Store, a: Address, k: &Secret, t: &WorkerTask, follow_ups: Vec
 }
 
 fn lookup(s: &mut Store, t: &NewTask) -> LookupResult {
-    s.lookup(&LookupReq {
-        id: t.id,
-        receipt: t.receipt.clone(),
-    })
-    .unwrap()
+    s.lookup(&LookupReq { id: t.id, receipt: t.receipt.clone() }).unwrap()
 }
 
 fn count(c: &mut Client, table: &str) -> i64 {
@@ -110,34 +101,14 @@ fn send_is_refused_loudly_and_repeats_are_harmless() {
     // Another task with the same id is not the same task.
     let mut other = task(a, a, Start::Now, 60);
     other.id = t.id;
-    assert_eq!(
-        s.send(&other).unwrap(),
-        SendResult::Refused {
-            reason: SendRefusal::IdTaken
-        }
-    );
+    assert_eq!(s.send(&other).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken });
     // Unknown addresses.
     let ghost = Address::random();
-    assert_eq!(
-        s.send(&task(ghost, a, Start::Now, 60)).unwrap(),
-        SendResult::Refused {
-            reason: SendRefusal::UnknownAddress
-        }
-    );
-    assert_eq!(
-        s.send(&task(a, ghost, Start::Now, 60)).unwrap(),
-        SendResult::Refused {
-            reason: SendRefusal::UnknownExpiryAddress
-        }
-    );
+    assert_eq!(s.send(&task(ghost, a, Start::Now, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::UnknownAddress });
+    assert_eq!(s.send(&task(a, ghost, Start::Now, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::UnknownExpiryAddress });
     // A start in the past with a lifetime that has already run out.
     let past = Start::At(Timestamp::from_micros(Timestamp::local_now().micros() - 120_000_000));
-    assert_eq!(
-        s.send(&task(a, a, past, 60)).unwrap(),
-        SendResult::Refused {
-            reason: SendRefusal::AlreadyExpired
-        }
-    );
+    assert_eq!(s.send(&task(a, a, past, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::AlreadyExpired });
     assert_eq!(count(&mut db.sql(), "task"), 1);
 }
 
@@ -151,11 +122,7 @@ fn a_repeat_of_a_send_is_still_answered_after_the_task_has_ended() {
     let w = claimed(claim(&mut s, a, &k, 30));
     assert_eq!(finish(&mut s, a, &k, &w, vec![]), FinishResult::Finished);
     assert!(matches!(s.send(&t).unwrap(), SendResult::AlreadyAccepted { .. }));
-    assert_eq!(
-        count(&mut db.sql(), "task"),
-        0,
-        "a repeated send must not bring a finished task back"
-    );
+    assert_eq!(count(&mut db.sql(), "task"), 0, "a repeated send must not bring a finished task back");
 }
 
 #[test]
@@ -207,20 +174,11 @@ fn a_missed_lease_frees_the_task_and_late_answers_are_refused() {
     s.send(&t).unwrap();
     let first = claimed(claim(&mut s, a, &k, 1));
     let renew = |s: &mut Store, w: &WorkerTask, lease| {
-        s.renew(&RenewReq {
-            address: a,
-            secret: k.clone(),
-            id: w.id,
-            attempt: w.attempt,
-            lease: Lease::new(lease).unwrap(),
-        })
-        .unwrap()
+        s.renew(&RenewReq { address: a, secret: k.clone(), id: w.id, attempt: w.attempt, lease: Lease::new(lease).unwrap() }).unwrap()
     };
     assert!(matches!(renew(&mut s, &first, 3), RenewResult::Renewed { .. }));
     // A renewal never shortens a lease.
-    let RenewResult::Renewed { leased_until } = renew(&mut s, &first, 1) else {
-        panic!()
-    };
+    let RenewResult::Renewed { leased_until } = renew(&mut s, &first, 1) else { panic!() };
     assert!(leased_until.micros() > first.leased_until.micros() + 1_500_000);
     std::thread::sleep(Duration::from_millis(3200));
     // The lease ended: renewing and finishing are refused even before anyone else claims.
@@ -233,12 +191,7 @@ fn a_missed_lease_frees_the_task_and_late_answers_are_refused() {
     assert_eq!(finish(&mut s, a, &k, &second, vec![]), FinishResult::Finished);
     assert_eq!(finish(&mut s, a, &k, &second, vec![]), FinishResult::AlreadyFinished);
     assert_eq!(finish(&mut s, a, &k, &first, vec![]), FinishResult::Late);
-    assert_eq!(
-        lookup(&mut s, &t),
-        LookupResult::Finished {
-            result: Payload::new(json!({"ok": true})).unwrap()
-        }
-    );
+    assert_eq!(lookup(&mut s, &t), LookupResult::Finished { result: Payload::new(json!({"ok": true})).unwrap() });
 }
 
 #[test]
@@ -254,13 +207,7 @@ fn finish_sends_follow_ups_in_the_same_transaction() {
     let good = task(b, a, Start::Now, 60);
     let bad = task(Address::random(), a, Start::Now, 60);
     let r = finish(&mut s, a, &k, &w, vec![good.clone(), bad]);
-    assert_eq!(
-        r,
-        FinishResult::FollowUpRefused {
-            index: 1,
-            reason: SendRefusal::UnknownAddress
-        }
-    );
+    assert_eq!(r, FinishResult::FollowUpRefused { index: 1, reason: SendRefusal::UnknownAddress });
     let mut c = db.sql();
     assert_eq!(count(&mut c, "task"), 1);
     assert_eq!(count(&mut c, "history"), 0);
@@ -288,21 +235,12 @@ fn expiry_moves_the_task_to_history_and_sends_one_notice() {
     assert_eq!(finish(&mut s, a, &ak, &w, vec![]), FinishResult::Late);
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
-    let LookupResult::Expired { notice } = lookup(&mut s, &t) else {
-        panic!()
-    };
+    let LookupResult::Expired { notice } = lookup(&mut s, &t) else { panic!() };
     // The expiry address collects the notice, which says what expired but not what it held.
     let n = claimed(claim(&mut s, e, &ek, 30));
     assert_eq!(n.id, notice);
     let body: Notice = serde_json::from_value(n.data.json().clone()).unwrap();
-    assert_eq!(
-        body,
-        Notice {
-            expired: t.id,
-            address: a,
-            attempts: 1
-        }
-    );
+    assert_eq!(body, Notice { expired: t.id, address: a, attempts: 1 });
     assert_eq!(finish(&mut s, e, &ek, &n, vec![]), FinishResult::Finished);
     assert_eq!(finish(&mut s, a, &ak, &w, vec![]), FinishResult::Late);
 }
@@ -326,12 +264,7 @@ fn a_notice_that_expires_becomes_a_dead_letter_that_never_expires() {
     )
     .unwrap();
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
-    let kinds: Vec<String> = c
-        .query("select kind::text from raventree.task", &[])
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let kinds: Vec<String> = c.query("select kind::text from raventree.task", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(kinds, vec!["dead"]);
     let d = claimed(claim(&mut s, Address::DEAD_LETTER, &dead_key, 30));
     assert_eq!(d.expires_at, Expires::Never);
@@ -347,10 +280,7 @@ fn lookup_answers_only_the_sender() {
     s.send(&t).unwrap();
     assert_eq!(lookup(&mut s, &t), LookupResult::Waiting);
     // Knowing the id is not enough, and neither is the address's secret.
-    let stranger = LookupReq {
-        id: t.id,
-        receipt: Receipt::random(),
-    };
+    let stranger = LookupReq { id: t.id, receipt: Receipt::random() };
     assert_eq!(s.lookup(&stranger).unwrap(), LookupResult::NotFound);
 }
 
@@ -364,18 +294,10 @@ fn no_secret_is_stored_in_the_clear() {
     let mut c = db.sql();
     let hex = [k.to_hex(), t.receipt.to_hex()];
     for table in ["address", "task", "history"] {
-        let dump: String = c
-            .query_one(
-                &format!("select coalesce(string_agg(x::text, ' '), '') from raventree.{table} x"),
-                &[],
-            )
-            .unwrap()
-            .get(0);
+        let dump: String =
+            c.query_one(&format!("select coalesce(string_agg(x::text, ' '), '') from raventree.{table} x"), &[]).unwrap().get(0);
         let raw: Vec<String> = c
-            .query(
-                &format!("select encode(secret_hash, 'hex') from raventree.address where '{table}' = 'address'"),
-                &[],
-            )
+            .query(&format!("select encode(secret_hash, 'hex') from raventree.address where '{table}' = 'address'"), &[])
             .unwrap()
             .iter()
             .filter_map(|r| r.get(0))
@@ -423,22 +345,10 @@ fn the_database_refuses_what_the_functions_must_never_do() {
     // Ended twice, edited, or ended in the wrong way.
     assert!(fails(&mut c, "update raventree.history set attempt = 9", "not edited"));
     assert!(fails(&mut c, "update raventree.history set outcome = 'expired'", "not edited"));
-    assert!(fails(
-        &mut c,
-        "insert into raventree.history select * from raventree.history",
-        "history_pkey"
-    ));
+    assert!(fails(&mut c, "insert into raventree.history select * from raventree.history", "history_pkey"));
     // Too long a life, or a start moved after it was sent.
-    assert!(fails(
-        &mut c,
-        "update raventree.task set expires_at = expires_at + interval '2 hours'",
-        "only its attempt"
-    ));
-    assert!(fails(
-        &mut c,
-        "update raventree.task set not_before = now() + interval '1 day'",
-        "only its attempt"
-    ));
+    assert!(fails(&mut c, "update raventree.task set expires_at = expires_at + interval '2 hours'", "only its attempt"));
+    assert!(fails(&mut c, "update raventree.task set not_before = now() + interval '1 day'", "only its attempt"));
     assert!(fails(&mut c, "update raventree.task set attempt = attempt + 5", "only its attempt"));
     assert!(fails(
         &mut c,
