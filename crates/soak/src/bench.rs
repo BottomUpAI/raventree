@@ -137,7 +137,7 @@ fn http_run(params: &str, n: u64, threads: usize, k: usize) -> serde_json::Value
                     "--threads",
                     "16",
                 ])
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn()
                 .unwrap_or_else(|e| die(&format!("cannot start the service: {e}"))),
         );
@@ -152,9 +152,11 @@ fn http_run(params: &str, n: u64, threads: usize, k: usize) -> serde_json::Value
             _ => die("services did not start"),
         }
     };
+    eprintln!("http: sending");
     let send = phase(threads, n, &|_, _| {
         assert!(matches!(c.send(&new_task(work.address, expiry.address)).unwrap(), SendResult::Accepted { .. }));
     });
+    eprintln!("http: sent in {send:.1} s; claiming");
     let claimed: Mutex<Vec<(TaskId, Attempt)>> = Mutex::new(vec![]);
     let claim = phase(threads, n, &|_, _| {
         let req = ClaimReq { address: work.address, secret: work.secret.clone(), lease: Lease::new(600).unwrap() };
@@ -305,9 +307,14 @@ pub fn run(o: &Opts) -> i32 {
         out["million"] = million(&params, threads);
     } else {
         let n: u64 = o.num("tasks", 100_000);
-        out["store"] = store_run(&params, n, threads);
-        let params2 = fresh_db(&pg);
-        out["http"] = http_run(&params2, n, o.num("http-threads", 32), o.num("http-services", 3));
+        let only = o.str("only").unwrap_or("");
+        if only != "http" {
+            out["store"] = store_run(&params, n, threads);
+        }
+        if only != "store" {
+            let params2 = fresh_db(&pg);
+            out["http"] = http_run(&params2, n, o.num("http-threads", 32), o.num("http-services", 3));
+        }
     }
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
     0

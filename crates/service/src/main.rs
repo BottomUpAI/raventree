@@ -189,6 +189,7 @@ struct Request {
 
 fn handle(mut conn: TcpStream, cfg: &Config, tx: &SyncSender<Work>) {
     let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = conn.set_nodelay(true);
     let (code, body) = match read_request(&mut conn) {
         Ok(req) => route(req, cfg, tx),
         Err((code, msg)) => (code, error_body(msg)),
@@ -206,7 +207,10 @@ fn handle(mut conn: TcpStream, cfg: &Config, tx: &SyncSender<Work>) {
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = conn.write_all(head.as_bytes()).and_then(|_| conn.write_all(body.as_bytes()));
+    // One write, so the answer is one packet (two small writes meet Nagle's delay and a 40 ms wait).
+    let mut answer = head.into_bytes();
+    answer.extend_from_slice(body.as_bytes());
+    let _ = conn.write_all(&answer);
     let _ = conn.shutdown(Shutdown::Both);
 }
 
