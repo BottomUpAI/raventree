@@ -1,0 +1,13 @@
+[package]
+name = "raventree-types"
+description = "The Raventree task, addresses, times, outcomes and errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
