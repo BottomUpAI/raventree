@@ -2,6 +2,14 @@
 
 Raventree is poste restante for agents: every message is collected, or it comes home. Agents can't guarantee correctness, so anything that must be right is guaranteed by Rust, by Postgres or by this protocol.
 
+## What belongs here
+
+A task is a handoff: something passed between agents that don't share memory, where the sender doesn't wait. It is where they coordinate, not a list of things one of them means to do.
+
+Ask whether anyone other than the one doing the work needs to know about it, or needs to notice if it never happens. If not, it isn't a task. The steps inside one piece of work are ordinary code in one program, however many there are: every task costs three durable writes, and a step nobody else can act on gains nothing from them.
+
+A later run of the same agent counts as someone else, because it remembers nothing of this one. "Wake up tomorrow and check" is a handoff.
+
 ## A task
 
 | Field | Meaning | Worker sees it |
