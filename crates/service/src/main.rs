@@ -172,8 +172,8 @@ fn bearer_matches(req: &Request, token: &[u8]) -> bool {
     match given {
         Some(g) if !token.is_empty() => {
             let mut diff = (g.len() != token.len()) as u8;
-            for i in 0..token.len() {
-                diff |= g.get(i).copied().unwrap_or(0) ^ token[i];
+            for (i, t) in token.iter().enumerate() {
+                diff |= g.get(i).copied().unwrap_or(0) ^ t;
             }
             diff == 0
         }
