@@ -181,3 +181,104 @@ impl Ledger {
         bad
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sent(l: &mut Ledger, not_before: i64, expires_at: i64) -> TaskId {
+        let id = TaskId::random();
+        l.sent(id, Sent { not_before, expires_at: Some(expires_at) });
+        id
+    }
+    fn claim(attempt: u32, got: i64, lease_end: i64) -> Claim {
+        Claim { attempt, asked: got - 10, got, not_before: 0, lease_end, uncertain: false }
+    }
+    fn says(bad: &[String], what: &str) -> bool {
+        bad.iter().any(|b| b.contains(what))
+    }
+
+    #[test]
+    fn a_clean_book_passes() {
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 100_000_000);
+        let b = sent(&mut l, 0, 100_000_000);
+        l.claimed(a, claim(1, 1_000_000, 3_000_000));
+        l.finished(a, 1, true, 2_000_000);
+        let notices = HashMap::from([(b, vec![(TaskId::random(), 200_000_000)])]);
+        assert_eq!(l.verify(&notices), Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_way_to_go_wrong_is_seen() {
+        let notice = |id: TaskId, at: i64| HashMap::from([(id, vec![(TaskId::random(), at)])]);
+        // lost: neither finished nor expired
+        let mut l = Ledger::default();
+        sent(&mut l, 0, 10);
+        assert!(says(&l.verify(&HashMap::new()), "lost"));
+        // ended twice: finished and expired
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 10);
+        l.finished(a, 1, true, 5);
+        assert!(says(&l.verify(&notice(a, 20_000_000)), "ended twice"));
+        // finished by two attempts
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 100_000_000);
+        l.finished(a, 1, true, 5);
+        l.finished(a, 2, false, 6);
+        assert!(says(&l.verify(&HashMap::new()), "attempts"));
+        // two notices for one expiry
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 10);
+        let two = HashMap::from([(a, vec![(TaskId::random(), 20_000_000), (TaskId::random(), 20_000_000)])]);
+        assert!(says(&l.verify(&two), "different notices"));
+        // a notice before the task was due to expire
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 50_000_000);
+        assert!(says(&l.verify(&notice(a, 40_000_000)), "before the task was due"));
+        // handed out before its start
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 9_000_000, 100_000_000);
+        l.claimed(a, claim(1, 1_000_000, 3_000_000));
+        l.finished(a, 1, true, 10_000_000);
+        assert!(says(&l.verify(&HashMap::new()), "before its start"));
+        // handed out while the last lease still ran
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 100_000_000);
+        l.claimed(a, claim(1, 1_000_000, 9_000_000));
+        l.claimed(a, claim(2, 2_000_000, 4_000_000));
+        l.finished(a, 2, true, 3_000_000);
+        assert!(says(&l.verify(&HashMap::new()), "lease ended"));
+        // handed out again after the finish was accepted
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 100_000_000);
+        l.claimed(a, claim(1, 1_000_000, 3_000_000));
+        l.finished(a, 1, true, 1_500_000);
+        l.claimed(a, claim(2, 4_000_000, 6_000_000));
+        assert!(says(&l.verify(&HashMap::new()), "handed out again"));
+        // an answer accepted after its lease ended, and one after the task's expiry
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 10_000_000);
+        l.claimed(a, claim(1, 1_000_000, 3_000_000));
+        l.finished(a, 1, true, 5_000_000);
+        l.answered(a, 1, "finish", 4_000_000, true);
+        let bad = l.verify(&HashMap::new());
+        assert!(says(&bad, "after its lease ended"));
+        l.answered(a, 1, "finish", 11_000_000, true);
+        assert!(says(&l.verify(&HashMap::new()), "after the expiry"));
+        // the same answer when the lease end is not known for sure is not held against anyone
+        let mut l = Ledger::default();
+        let a = sent(&mut l, 0, 100_000_000);
+        l.claimed(a, claim(1, 1_000_000, 3_000_000));
+        l.lease_uncertain(a, 1);
+        l.finished(a, 1, true, 5_000_000);
+        l.answered(a, 1, "finish", 4_000_000, true);
+        assert!(l.verify(&HashMap::new()).is_empty());
+        // a notice for, or a finish of, something nobody sent; and totals that do not add up
+        let mut l = Ledger::default();
+        let ghost = TaskId::random();
+        l.finished(ghost, 1, true, 1);
+        assert!(says(&l.verify(&notice(ghost, 1)), "nobody sent"));
+        assert!(says(&l.verify(&HashMap::new()), "never sent"));
+    }
+}
