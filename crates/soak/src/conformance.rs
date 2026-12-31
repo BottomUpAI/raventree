@@ -25,16 +25,8 @@ pub fn check(c: &mut Client) -> Vec<String> {
     let refused =
         |reason: &'static str| move |r: &Result<Value, String>| matches!(r, Ok(v) if v["result"] == "refused" && v["reason"] == reason);
     let errored = |r: &Result<Value, String>| r.is_err();
-    expect(
-        "a task good for 61 minutes",
-        call(c, "send", task(json!(3660), json!("now"), a, json!({}))),
-        &errored,
-    );
-    expect(
-        "a task good for 0 seconds",
-        call(c, "send", task(json!(0), json!("now"), a, json!({}))),
-        &refused("already_expired"),
-    );
+    expect("a task good for 61 minutes", call(c, "send", task(json!(3660), json!("now"), a, json!({}))), &errored);
+    expect("a task good for 0 seconds", call(c, "send", task(json!(0), json!("now"), a, json!({}))), &refused("already_expired"));
     expect(
         "an address nobody made",
         call(c, "send", task(json!(60), json!("now"), Address::random(), json!({}))),
@@ -45,22 +37,10 @@ pub fn check(c: &mut Client) -> Vec<String> {
         call(c, "send", task(json!(60), json!({"at": 1_000_000}), a, json!({}))),
         &refused("already_expired"),
     );
-    expect(
-        "200 KB of data",
-        call(c, "send", task(json!(60), json!("now"), a, json!({"x": "y".repeat(200_000)}))),
-        &errored,
-    );
+    expect("200 KB of data", call(c, "send", task(json!(60), json!("now"), a, json!({"x": "y".repeat(200_000)}))), &errored);
     let ok = task(json!(60), json!({"in": 3_000_000_000u64}), a, json!({}));
-    expect(
-        "a start decades ahead",
-        call(c, "send", ok.clone()),
-        &|r| matches!(r, Ok(v) if v["result"] == "accepted"),
-    );
-    expect(
-        "the same task again",
-        call(c, "send", ok.clone()),
-        &|r| matches!(r, Ok(v) if v["result"] == "already_accepted"),
-    );
+    expect("a start decades ahead", call(c, "send", ok.clone()), &|r| matches!(r, Ok(v) if v["result"] == "accepted"));
+    expect("the same task again", call(c, "send", ok.clone()), &|r| matches!(r, Ok(v) if v["result"] == "already_accepted"));
     let mut other = ok.clone();
     other["data"] = json!({"different": true});
     expect("another task, same id", call(c, "send", other), &refused("id_taken"));

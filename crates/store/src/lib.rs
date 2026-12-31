@@ -120,8 +120,7 @@ impl Store {
     }
     /// Operator: make `address`, or give it a new secret.
     pub fn issue(&mut self, address: Address, secret: &Secret) -> Result<(), Error> {
-        self.client
-            .execute(&self.stmts[Op::Issue as usize], &[&address.uuid(), &secret.to_hex()])?;
+        self.client.execute(&self.stmts[Op::Issue as usize], &[&address.uuid(), &secret.to_hex()])?;
         Ok(())
     }
 }

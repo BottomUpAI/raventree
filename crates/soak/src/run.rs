@@ -128,10 +128,7 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
         ctx.with(|l| l.count("answers_lost"));
         if mix(ctx.seed, t.id, 5).is_multiple_of(2) {
             // Ask the store what became of it, by the receipt only the sender holds.
-            let req = LookupReq {
-                id: t.id,
-                receipt: t.receipt.clone(),
-            };
+            let req = LookupReq { id: t.id, receipt: t.receipt.clone() };
             let found = loop {
                 match ctx.client.lookup(&req) {
                     Err(Error::Unreachable(_)) if first + 120_000_000 > now() => sleep_ms(100),
@@ -143,13 +140,7 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
                 Ok(_) => {
                     ctx.with(|l| {
                         l.count("resolved_by_lookup");
-                        l.sent(
-                            t.id,
-                            Sent {
-                                not_before: first,
-                                expires_at: None,
-                            },
-                        );
+                        l.sent(t.id, Sent { not_before: first, expires_at: None });
                     });
                     return;
                 }
@@ -184,18 +175,10 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
                         expires_at.micros() - not_before.micros()
                     ));
                 }
-                l.sent(
-                    t.id,
-                    Sent {
-                        not_before: not_before.micros(),
-                        expires_at: Some(expires_at.micros()),
-                    },
-                );
+                l.sent(t.id, Sent { not_before: not_before.micros(), expires_at: Some(expires_at.micros()) });
             });
         }
-        Ok(SendResult::Refused {
-            reason: SendRefusal::AlreadyExpired,
-        }) => ctx.with(|l| l.count("send_refused_already_expired")),
+        Ok(SendResult::Refused { reason: SendRefusal::AlreadyExpired }) => ctx.with(|l| l.count("send_refused_already_expired")),
         Ok(SendResult::Refused { reason }) => ctx.with(|l| l.violation(format!("{}: a send was refused: {reason:?}", t.id))),
         Err(e) => ctx.with(|l| l.violation(format!("{}: a send never got a definite answer: {e}", t.id))),
     }
@@ -206,11 +189,7 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
 fn worker(ctx: &Arc<Ctx>) {
     while !ctx.stop.load(Ordering::Relaxed) {
         let asked = now();
-        let req = ClaimReq {
-            address: ctx.work,
-            secret: ctx.work_secret.clone(),
-            lease: Lease::new(2).unwrap(),
-        };
+        let req = ClaimReq { address: ctx.work, secret: ctx.work_secret.clone(), lease: Lease::new(2).unwrap() };
         match ctx.client.claim(&req) {
             Ok(ClaimResult::Claimed { task }) => {
                 let got = now();
@@ -249,14 +228,7 @@ fn handle(ctx: &Arc<Ctx>, t: WorkerTask) {
             sleep_until(t.leased_until.micros() + 1_500_000);
             ctx_count(c, "worker_stalled");
             if let Some(r) = finish_loop(c, &t, false) {
-                ctx_count(
-                    c,
-                    if matches!(r, FinishResult::Late) {
-                        "stalled_answer_refused"
-                    } else {
-                        "stalled_answer_NOT_refused"
-                    },
-                );
+                ctx_count(c, if matches!(r, FinishResult::Late) { "stalled_answer_refused" } else { "stalled_answer_NOT_refused" });
             }
         }),
         Class::Double if first => ctx.spawn(move |c| {
@@ -270,13 +242,8 @@ fn handle(ctx: &Arc<Ctx>, t: WorkerTask) {
         Class::Renewer if first => ctx.spawn(move |c| {
             sleep_ms(1000);
             let asked = now();
-            let req = RenewReq {
-                address: c.work,
-                secret: c.work_secret.clone(),
-                id: t.id,
-                attempt: t.attempt,
-                lease: Lease::new(2).unwrap(),
-            };
+            let req =
+                RenewReq { address: c.work, secret: c.work_secret.clone(), id: t.id, attempt: t.attempt, lease: Lease::new(2).unwrap() };
             match c.client.renew(&req) {
                 Ok(RenewResult::Renewed { leased_until }) => c.with(|l| {
                     l.renewed(t.id, t.attempt.get(), leased_until.micros());
@@ -324,14 +291,9 @@ fn finish_loop(c: &Ctx, t: &WorkerTask, retry: bool) -> Option<FinishResult> {
                         FinishResult::Finished | FinishResult::AlreadyFinished => {
                             l.finished(t.id, t.attempt.get(), r == FinishResult::Finished, got);
                             if let Some(f) = &follow {
-                                l.sent(
-                                    f.id,
-                                    Sent {
-                                        not_before: first,
-                                        expires_at: None,
-                                    },
-                                );
-                                l.count("follow_ups_sent_by_finish");
+                                if l.sent(f.id, Sent { not_before: first, expires_at: None }) {
+                                    l.count("follow_ups_sent_by_finish");
+                                }
                             }
                         }
                         FinishResult::Late => l.count("finish_refused_late"),
@@ -362,14 +324,7 @@ fn follow_up(c: &Ctx, t: &WorkerTask) -> Option<NewTask> {
     }
     let derived = |salt: u64| mix(c.seed, t.id, salt);
     let id = TaskId::from_uuid(uuid_from(derived(10), derived(11)));
-    let receipt = Receipt::from_hex(&format!(
-        "{:016x}{:016x}{:016x}{:016x}",
-        derived(12),
-        derived(13),
-        derived(14),
-        derived(15)
-    ))
-    .unwrap();
+    let receipt = Receipt::from_hex(&format!("{:016x}{:016x}{:016x}{:016x}", derived(12), derived(13), derived(14), derived(15))).unwrap();
     Some(NewTask {
         id,
         address: c.work,
@@ -404,11 +359,7 @@ struct Rig {
 
 impl Rig {
     fn start_service(&self, i: usize) {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.out.join(format!("service-{i}.log")))
-            .unwrap();
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.out.join(format!("service-{i}.log"))).unwrap();
         let child = Command::new(self.exe_dir.join("raventree-service"))
             .args(["--listen", &format!("127.0.0.1:{}", self.ports[i]), "--db", &self.db_params])
             .args(["--admin-token-file", self.token_file.to_str().unwrap(), "--threads", "8"])
@@ -424,11 +375,7 @@ impl Rig {
         }
     }
     fn start_collector(&self) {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.out.join("collector.log"))
-            .unwrap();
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.out.join("collector.log")).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
             .arg("collector")
             .args(self.collector_args.lock().unwrap().iter())
@@ -454,12 +401,7 @@ fn free_port() -> u16 {
 }
 
 fn shell(cmd: &str) {
-    let ok = Command::new("sh")
-        .args(["-c", cmd])
-        .stdout(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let ok = Command::new("sh").args(["-c", cmd]).stdout(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     if !ok {
         eprintln!("raventree-soak: command failed: {cmd}");
     }
@@ -493,10 +435,7 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
 
     // A fresh database with the (possibly broken) schema.
     let dbname = format!("rv_soak_{}", TaskId::random().uuid().simple());
-    Pg::connect(&format!("{pg} dbname=postgres"), NoTls)
-        .unwrap()
-        .batch_execute(&format!("create database {dbname}"))
-        .unwrap();
+    Pg::connect(&format!("{pg} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {dbname}")).unwrap();
     let db_params = format!("{pg} dbname={dbname}");
     let schema = mutants::apply(SCHEMA, names, strip).unwrap_or_else(|e| die(&e));
     install(&db_params, &schema).unwrap_or_else(|e| die(&e.to_string()));
@@ -504,16 +443,10 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
     let mut early = vec![];
     if names.is_empty() || names == ["lifetime-unchecked"] {
         let side = format!("{dbname}_c");
-        Pg::connect(&format!("{pg} dbname=postgres"), NoTls)
-            .unwrap()
-            .batch_execute(&format!("create database {side}"))
-            .unwrap();
+        Pg::connect(&format!("{pg} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {side}")).unwrap();
         install(&format!("{pg} dbname={side}"), &schema).unwrap_or_else(|e| die(&e.to_string()));
         early = conformance::check(&mut Pg::connect(&format!("{pg} dbname={side}"), NoTls).unwrap());
-        Pg::connect(&format!("{pg} dbname=postgres"), NoTls)
-            .unwrap()
-            .batch_execute(&format!("drop database {side} with (force)"))
-            .unwrap();
+        Pg::connect(&format!("{pg} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("drop database {side} with (force)")).unwrap();
     }
 
     let token = Secret::random().to_hex();
@@ -717,9 +650,7 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
     for (id, notice) in &expired_ids {
         if let Some(seen) = notices.get(id) {
             if seen.iter().any(|(n, _)| n != notice) {
-                violations.push(format!(
-                    "{id}: the collector saw a different notice from the one the store recorded"
-                ));
+                violations.push(format!("{id}: the collector saw a different notice from the one the store recorded"));
             }
         }
     }
@@ -776,10 +707,7 @@ pub fn mutants(o: &Opts) -> i32 {
     let only = o.list("only");
     let mut rows = vec![];
     let mut survivors = 0;
-    for m in mutants::MUTANTS
-        .iter()
-        .filter(|m| only.is_empty() || only.iter().any(|n| n == m.name))
-    {
+    for m in mutants::MUTANTS.iter().filter(|m| only.is_empty() || only.iter().any(|n| n == m.name)) {
         for strip in [false, true] {
             let dir = out.join(format!("{}{}", m.name, if strip { "-bare" } else { "" }));
             let outcome = soak(o, &[m.name], strip, &dir);

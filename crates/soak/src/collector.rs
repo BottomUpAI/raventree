@@ -12,17 +12,9 @@ pub fn run(o: &Opts) -> i32 {
     let services: Vec<String> = o.req("services").split(',').map(String::from).collect();
     let address = Address::from_uuid(o.req("address").parse().expect("address"));
     let secret = Secret::from_hex(&std::env::var("RV_SECRET").expect("RV_SECRET")).expect("secret");
-    let mut book = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(o.req("ledger"))
-        .expect("ledger file");
+    let mut book = OpenOptions::new().create(true).append(true).open(o.req("ledger")).expect("ledger file");
     let client = Client::new(services, Duration::from_secs(3));
-    let claim = ClaimReq {
-        address,
-        secret: secret.clone(),
-        lease: Lease::new(5).unwrap(),
-    };
+    let claim = ClaimReq { address, secret: secret.clone(), lease: Lease::new(5).unwrap() };
     loop {
         match client.claim(&claim) {
             Ok(ClaimResult::Claimed { task }) => {

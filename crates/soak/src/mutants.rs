@@ -24,12 +24,7 @@ pub const MUTANTS: &[Mutant] = &[
         replacement: "    delete from raventree.task where id = t.id;\n",
         what: "Expire deletes the task and writes no history",
     },
-    Mutant {
-        name: "notice-dropped",
-        marker: "expire-notice",
-        replacement: "",
-        what: "Expire writes history but sends no notice",
-    },
+    Mutant { name: "notice-dropped", marker: "expire-notice", replacement: "", what: "Expire writes history but sends no notice" },
     Mutant {
         name: "expires-early",
         marker: "expire-due",
@@ -86,10 +81,7 @@ pub const MUTANTS: &[Mutant] = &[
 pub fn apply(schema: &str, names: &[&str], strip_constraints: bool) -> Result<String, String> {
     let mut s = schema.to_string();
     for n in names {
-        let m = MUTANTS
-            .iter()
-            .find(|m| m.name == *n)
-            .ok_or_else(|| format!("no mutant called {n}"))?;
+        let m = MUTANTS.iter().find(|m| m.name == *n).ok_or_else(|| format!("no mutant called {n}"))?;
         let open = format!("--m:{}\n", m.marker);
         let i = s.find(&open).ok_or_else(|| format!("marker {} not found", m.marker))?;
         let j = i + s[i..].find("--/m\n").ok_or("unterminated marker")?;
