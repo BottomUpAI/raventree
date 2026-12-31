@@ -1,5 +1,6 @@
 #!/bin/sh
 # The limits that keep this project small, enforced from the first commit.
+# Sizes are apparent sizes: plain du counts compressed blocks on a compressing filesystem.
 # Measures a clean build of every crate and test, the size of target/, and the number of
 # third-party crates the product (service and client) pulls in. Fails if any is over ci/limits.env.
 # Usage: ci/limits.sh            (run from the repository root; builds into ./target after deleting it)
@@ -11,7 +12,7 @@ start=$(date +%s)
 cargo build --workspace --all-targets --locked
 cargo test --workspace --no-run --locked
 secs=$(( $(date +%s) - start ))
-mb=$(du -sm target | cut -f1)
+mb=$(du -sm --apparent-size target | cut -f1)
 # Third-party crates, once each, that the service and the client need to run (not tests, not the soak tool).
 deps=$(cargo tree -p raventree-service -p raventree-client -e normal,build --prefix none --locked \
   | grep -v '^raventree' | sed 's/ (.*//; s/ \*$//' | sort -u | wc -l)

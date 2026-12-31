@@ -23,3 +23,10 @@ debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+# None at all for other people's crates.
+[profile.dev.package."*"]
+debug = false
+
+[profile.test.package."*"]
+debug = false
