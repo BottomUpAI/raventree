@@ -265,9 +265,31 @@ fn million(params: &str, threads: usize) -> serde_json::Value {
     })
 }
 
+/// Send rate in three successive runs of 20,000, into whatever the database already holds.
+fn probe(params: &str, threads: usize) -> serde_json::Value {
+    let su = setup(params);
+    let stores: Vec<Mutex<Store>> = (0..threads).map(|_| Mutex::new(Store::connect(params).unwrap())).collect();
+    let rates: Vec<f64> = (0..3)
+        .map(|_| {
+            let secs = phase(threads, 20_000, &|t, _| {
+                stores[t].lock().unwrap().send(&new_task(su.work, su.expiry)).unwrap();
+            });
+            (20_000.0 / secs).round()
+        })
+        .collect();
+    let mut sql = Pg::connect(params, NoTls).unwrap();
+    json!({"threads": threads, "send_per_s_three_runs_of_20000": rates, "sizes": sizes(&mut sql)})
+}
+
 pub fn run(o: &Opts) -> i32 {
     let pg = o.req("pg").to_string();
     let threads: usize = o.num("threads", 16);
+    if let Some(db) = o.str("probe") {
+        // `--probe NAME` uses the existing database NAME; `--probe new` a fresh, empty one.
+        let params = if db == "new" { fresh_db(&pg) } else { format!("{pg} dbname={db}") };
+        println!("{}", serde_json::to_string_pretty(&probe(&params, threads)).unwrap());
+        return 0;
+    }
     let params = fresh_db(&pg);
     let version: String = Pg::connect(&params, NoTls).unwrap().query_one("select version()", &[]).unwrap().get(0);
     let settings: Vec<(String, String)> = Pg::connect(&params, NoTls)
