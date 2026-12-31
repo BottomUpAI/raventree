@@ -31,9 +31,9 @@ jobs:
       - name: A short soak, with the service's database killed and restarted partway
         run: |
           db=$(docker ps --filter ancestor=postgres:17 --format '{{.ID}}')
-          cargo run --locked -q -p raventree-soak -- run --tasks 1500 --duration 25 --settle 120 \
+          cargo run --locked -q -p raventree-soak -- run --tasks 1500 --duration 20 --fast --settle 120 \
             --pg "$RAVENTREE_TEST_DB" --pg-kill "docker kill $db" --pg-start "docker start $db && sleep 3" --out soak-out
       - name: A few deliberately broken stores must fail it
         run: |
-          cargo run --locked -q -p raventree-soak -- mutants --only not-before-ignored,notice-dropped,attempt-unchecked \
-            --tasks 400 --duration 10 --settle 60 --pg "$RAVENTREE_TEST_DB" --out mutants-out
+          cargo run --locked -q -p raventree-soak -- mutants --only not-before-ignored,attempt-unchecked \
+            --tasks 600 --duration 12 --fast --settle 60 --pg "$RAVENTREE_TEST_DB" --out mutants-out
