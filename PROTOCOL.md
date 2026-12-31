@@ -1,0 +1,72 @@
+# The Raventree protocol, draft 1
+
+Raventree is poste restante for agents: every message is collected, or it comes home. Agents can't guarantee correctness, so anything that must be right is guaranteed by Rust, by Postgres or by this protocol.
+
+## A task
+
+| Field | Meaning | Worker sees it |
+| --- | --- | --- |
+| `id` | UUID. Also the idempotency key for anything the worker does. | yes |
+| `address` | UUID of who may collect it. Knowing an address lets you send to it, not read from it. | yes |
+| `not_before` | The earliest moment it can be claimed. Defaults to now; may be decades ahead. | yes |
+| `expires_at` | Required, at most one hour after `not_before`, by the store's clock. | yes |
+| `expiry_address` | Who is told if it expires. Required. | no |
+| `data` | JSON, at most 64 KB. Large things go by reference; secret fields are encrypted by the sender. | yes |
+
+The store also keeps two fields of its own: `leased_until` and `attempt`.
+
+## Six operations
+
+1. **Send.** Refused loudly if a field is missing, the expiry is too far ahead, or the address is unknown.
+2. **Claim.** Hands one waiting task to one worker, for a limited time, and never before its start time.
+3. **Renew.** The worker's harness says it is still alive. A missed renewal frees the task, and the attempt number goes up.
+4. **Finish.** Records what became of the task and sends any follow-up tasks, all in one transaction.
+5. **Expire.** Done by the store alone. The task moves to history and a notice goes to its expiry address, in one transaction.
+6. **Look up.** Tells a sender what became of a task it sent: scheduled, waiting, claimed, finished (with its result) or expired.
+
+## Delays and dependencies
+
+The base knows about start times and nothing about dependencies. Waiting for other tasks is an ordinary task that looks and decides:
+
+1. Send A, B and C now. Send D to start in five minutes, with a counter.
+2. D looks up A, B and C. If all succeeded, it finishes and sends E.
+3. If any failed or expired, it finishes and reports failure to the caller at once.
+4. If any is still running and the counter is above 0, it finishes and sends itself again, five minutes later, with the counter one lower.
+5. If the counter is 0, it finishes and reports failure to the caller.
+
+Each of these is one Finish, so D can't vanish between looking and acting. D can't wait forever either, because A, B and C must each end.
+
+Work longer than an hour is the same pattern: one task starts it, and others check on it.
+
+## What the store promises
+
+1. An accepted task survives a crash of the store, the worker or the sender.
+2. A task leaves the table only in a transaction that records what became of it.
+3. Every task ends exactly once: finished or expired.
+4. An answer from a lease that has ended is refused.
+5. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire, and a person is told.
+
+## What it does not promise
+
+- That work runs only once. A worker can die after acting and before finishing, so side effects must be idempotent.
+- That work was done well. A sender who cares gives the worker a verifier's address instead of its own.
+- That tasks arrive in order.
+
+## What it assumes
+
+- One Postgres, whose clock is the only clock.
+- Workers crash, stall, lie and answer twice.
+- A simple watcher runs somewhere else. Each minute it sends a task meant to expire, and raises an alarm if the notice doesn't come back.
+
+## Left to extensions
+
+Success and failure addresses, dependencies, repeating schedules, time zones, verification, retries and backoff, task sizes and the lease times they map to, nested encryption, and the thunk harness.
+
+## The first test
+
+Send 10,000 empty tasks. Give some a later start. Kill the collector and Postgres partway through. Pass only if tasks sent equals tasks finished plus tasks expired, every expiry has its notice, and none was handed out early.
+
+## Outside this protocol
+
+- **Asking a person something.** The protocol has only actions: open a ticket, send a message, leave a note, and schedule a task that checks for a result later.
+- **Versions.** A thunk's version names its contract, not its code. That belongs to the harness.
