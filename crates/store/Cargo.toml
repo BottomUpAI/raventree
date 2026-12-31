@@ -1,0 +1,15 @@
+[package]
+name = "raventree-store"
+description = "The Raventree schema and its six operations, each one Postgres transaction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+raventree-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+postgres = { version = "0.19", default-features = false, features = ["with-uuid-1", "with-serde_json-1"] }
