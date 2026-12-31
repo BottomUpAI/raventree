@@ -107,8 +107,33 @@ fn send_is_refused_loudly_and_repeats_are_harmless() {
     assert_eq!(s.send(&task(ghost, a, Start::Now, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::UnknownAddress });
     assert_eq!(s.send(&task(a, ghost, Start::Now, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::UnknownExpiryAddress });
     // A start in the past with a lifetime that has already run out.
-    let past = Start::At(Timestamp::from_micros(Timestamp::local_now().micros() - 120_000_000));
+    let past = Start::At(Timestamp::from_micros(Timestamp::local_now().micros() - 120_000_000).unwrap());
     assert_eq!(s.send(&task(a, a, past, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::AlreadyExpired });
+    // The store's own address is not for senders, and may not be named to be told of an expiry.
+    s.issue(Address::DEAD_LETTER, &Secret::random()).unwrap();
+    assert_eq!(s.send(&task(Address::DEAD_LETTER, a, Start::Now, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::UnknownAddress });
+    assert_eq!(
+        s.send(&task(a, Address::DEAD_LETTER, Start::Now, 60)).unwrap(),
+        SendResult::Refused { reason: SendRefusal::UnknownExpiryAddress }
+    );
+    // A start more than a hundred years away.
+    let far = Start::At(Timestamp::from_micros(MAX_TIMESTAMP_MICROS).unwrap());
+    assert_eq!(s.send(&task(a, a, far, 60)).unwrap(), SendResult::Refused { reason: SendRefusal::StartTooFar });
+    assert_eq!(count(&mut db.sql(), "task"), 1);
+}
+
+#[test]
+fn many_sends_of_the_same_task_at_once_agree() {
+    let db = Db::new();
+    let (a, _) = address(&mut db.store());
+    let t = task(a, a, Start::Now, 60);
+    let answers: Vec<SendResult> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..12).map(|_| sc.spawn(|| db.store().send(&t).unwrap())).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let accepted = answers.iter().filter(|r| matches!(r, SendResult::Accepted { .. })).count();
+    let again = answers.iter().filter(|r| matches!(r, SendResult::AlreadyAccepted { .. })).count();
+    assert_eq!((accepted, again), (1, 11), "{answers:?}");
     assert_eq!(count(&mut db.sql(), "task"), 1);
 }
 

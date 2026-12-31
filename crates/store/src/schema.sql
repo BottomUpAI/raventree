@@ -185,10 +185,19 @@ begin
   if v_exp <= now() then
     return '{"result":"refused","reason":"already_expired"}';
   end if;
-  if not exists (select 1 from raventree.address where id = (r->>'address')::uuid) then
+  if v_nb > now() + interval '100 years' then
+    return '{"result":"refused","reason":"start_too_far"}';
+  end if;
+  -- An address exists once an operator has issued its secret. The dead-letter address is the
+  -- store's own: nobody sends to it, and nobody may name it to be told of an expiry.
+  if not exists (select 1 from raventree.address
+                 where id = (r->>'address')::uuid and secret_hash is not null
+                   and id <> '00000000-0000-0000-0000-00000000dead') then
     return '{"result":"refused","reason":"unknown_address"}';
   end if;
-  if not exists (select 1 from raventree.address where id = (r->>'expiry_address')::uuid) then
+  if not exists (select 1 from raventree.address
+                 where id = (r->>'expiry_address')::uuid and secret_hash is not null
+                   and id <> '00000000-0000-0000-0000-00000000dead') then
     return '{"result":"refused","reason":"unknown_expiry_address"}';
   end if;
 
@@ -198,8 +207,11 @@ begin
   on conflict (id) do nothing;
   get diagnostics v_n = row_count;
   if v_n = 0 then
-    -- another send of this id committed while we were checking
+    -- another send of this id committed while we were checking, and may even have ended since
     select request_hash, not_before, expires_at into v_old from raventree.task where id = v_id;
+    if not found then
+      select request_hash, not_before, expires_at into v_old from raventree.history where id = v_id;
+    end if;
     if v_old.request_hash = v_hash then
       return jsonb_build_object('result', 'already_accepted',
         'not_before', raventree._us(v_old.not_before), 'expires_at', raventree._us(v_old.expires_at));

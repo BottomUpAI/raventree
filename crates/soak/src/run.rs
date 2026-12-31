@@ -48,8 +48,12 @@ enum Class {
     Poison,
     /// Dies on the first claim and never answers it.
     DieOnce,
-    /// Answers the first claim after its lease has ended.
+    /// Answers the first claim shortly after its lease has ended, while a second worker holds the task
+    /// (the second holder is slow, so the stale answer arrives during a live lease with another attempt number).
     Stall,
+    /// Sent to an address with only one careful, slow worker, so nobody else claims it when its lease
+    /// ends; it answers the first claim late anyway. Only the lease's end can refuse that answer.
+    Lone,
     /// Answers the first claim twice.
     Double,
     /// Renews its lease once, then answers after the first lease would have ended.
@@ -63,6 +67,7 @@ fn class(seed: u64, id: TaskId) -> Class {
         70..=149 => Class::Stall,
         150..=199 => Class::Double,
         200..=249 => Class::Renewer,
+        250..=279 => Class::Lone,
         _ => Class::Good,
     }
 }
@@ -71,6 +76,8 @@ struct Ctx {
     client: Client,
     work: Address,
     work_secret: Secret,
+    work2: Address,
+    work2_secret: Secret,
     collector: Address,
     seed: u64,
     ledger: Mutex<Ledger>,
@@ -103,12 +110,12 @@ fn sender(ctx: &Arc<Ctx>, indices: Vec<u64>, total: u64, t0: Instant, duration: 
             _ if poison => Start::Now,
             0..=69 => Start::Now,
             70..=89 => Start::In(Delay::new(1 + (r >> 8) % 20).unwrap()),
-            _ => Start::At(Timestamp::from_micros(now() + (1 + (r >> 8) as i64 % 20) * 1_000_000)),
+            _ => Start::At(Timestamp::from_micros(now() + (1 + (r >> 8) as i64 % 20) * 1_000_000).unwrap()),
         };
         let lifetime = if poison { 6 } else { 20 + (r >> 16) % 21 } as u32;
         let t = NewTask {
             id,
-            address: ctx.work,
+            address: home(ctx, id).0,
             start,
             lifetime: Lifetime::new(lifetime).unwrap(),
             expiry_address: ctx.collector,
@@ -186,10 +193,21 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
 
 // ---- workers -------------------------------------------------------------------------------------
 
-fn worker(ctx: &Arc<Ctx>) {
+/// Where a task is collected, and with what secret.
+fn home(c: &Ctx, id: TaskId) -> (Address, Secret) {
+    if class(c.seed, id) == Class::Lone {
+        (c.work2, c.work2_secret.clone())
+    } else {
+        (c.work, c.work_secret.clone())
+    }
+}
+
+/// `lone` workers serve the second address: one at a time, no hurry.
+fn worker(ctx: &Arc<Ctx>, lone: bool) {
     while !ctx.stop.load(Ordering::Relaxed) {
         let asked = now();
-        let req = ClaimReq { address: ctx.work, secret: ctx.work_secret.clone(), lease: Lease::new(2).unwrap() };
+        let (address, secret) = if lone { (ctx.work2, ctx.work2_secret.clone()) } else { (ctx.work, ctx.work_secret.clone()) };
+        let req = ClaimReq { address, secret, lease: Lease::new(2).unwrap() };
         match ctx.client.claim(&req) {
             Ok(ClaimResult::Claimed { task }) => {
                 let got = now();
@@ -207,7 +225,11 @@ fn worker(ctx: &Arc<Ctx>) {
                         },
                     )
                 });
-                handle(ctx, task);
+                if lone {
+                    handle_lone(ctx, task);
+                } else {
+                    handle(ctx, task);
+                }
             }
             Ok(ClaimResult::Empty) => sleep_ms(15),
             Ok(ClaimResult::BadSecret) => {
@@ -225,11 +247,16 @@ fn handle(ctx: &Arc<Ctx>, t: WorkerTask) {
         Class::Poison => ctx.with(|l| l.count("worker_died_on_poison")),
         Class::DieOnce if first => ctx.with(|l| l.count("worker_died_once")),
         Class::Stall if first => ctx.spawn(move |c| {
-            sleep_until(t.leased_until.micros() + 1_500_000);
+            sleep_until(t.leased_until.micros() + 400_000);
             ctx_count(c, "worker_stalled");
             if let Some(r) = finish_loop(c, &t, false) {
                 ctx_count(c, if matches!(r, FinishResult::Late) { "stalled_answer_refused" } else { "stalled_answer_NOT_refused" });
             }
+        }),
+        // The second holder of a stalled task is slow: its lease is live when the stale answer arrives.
+        Class::Stall if t.attempt.get() == 2 => ctx.spawn(move |c| {
+            sleep_ms(1200);
+            finish_loop(c, &t, true);
         }),
         Class::Double if first => ctx.spawn(move |c| {
             ctx_count(c, "worker_answered_twice");
@@ -263,6 +290,18 @@ fn handle(ctx: &Arc<Ctx>, t: WorkerTask) {
     }
 }
 
+fn handle_lone(ctx: &Arc<Ctx>, t: WorkerTask) {
+    if t.attempt.get() == 1 {
+        sleep_until(t.leased_until.micros() + 300_000);
+        ctx_count(ctx, "lone_worker_stalled");
+        if let Some(r) = finish_loop(ctx, &t, false) {
+            ctx_count(ctx, if matches!(r, FinishResult::Late) { "lone_answer_refused" } else { "lone_answer_NOT_refused" });
+        }
+    } else {
+        finish_loop(ctx, &t, true);
+    }
+}
+
 fn ctx_count(c: &Ctx, what: &'static str) {
     c.with(|l| l.count(what));
 }
@@ -271,9 +310,10 @@ fn ctx_count(c: &Ctx, what: &'static str) {
 /// a lost answer (a good worker does; a stalled one has no reason to).
 fn finish_loop(c: &Ctx, t: &WorkerTask, retry: bool) -> Option<FinishResult> {
     let follow = follow_up(c, t);
+    let (address, secret) = home(c, t.id);
     let req = FinishReq {
-        address: c.work,
-        secret: c.work_secret.clone(),
+        address,
+        secret,
         id: t.id,
         attempt: t.attempt,
         result: Payload::new(json!({"done": true})).unwrap(),
@@ -477,7 +517,7 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
             }
         }
     };
-    let (work, collector) = (issue(None), issue(None));
+    let (work, work2, collector) = (issue(None), issue(None), issue(None));
     issue(Some(Address::DEAD_LETTER));
 
     let ledger_file = out.join("collector-ledger.txt");
@@ -497,6 +537,8 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
         client: Client::new(rig.urls(), Duration::from_secs(5)),
         work: work.address,
         work_secret: work.secret.clone(),
+        work2: work2.address,
+        work2_secret: work2.secret.clone(),
         collector: collector.address,
         seed,
         ledger: Mutex::new(Ledger::default()),
@@ -504,10 +546,10 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
         spawned: Mutex::new(vec![]),
     });
     let t0 = Instant::now();
-    let workers: Vec<_> = (0..n_workers)
-        .map(|_| {
+    let workers: Vec<_> = (0..n_workers + 2)
+        .map(|i| {
             let c = ctx.clone();
-            thread::spawn(move || worker(&c))
+            thread::spawn(move || worker(&c, i >= n_workers))
         })
         .collect();
     let senders: Vec<_> = (0..n_senders as u64)
