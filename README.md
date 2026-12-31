@@ -37,6 +37,8 @@ target/debug/raventree-soak mutants --pg "$RAVENTREE_TEST_DB" ...   # each broke
 
 Running the service: `raventree-service --listen 127.0.0.1:8480 --db "host=... dbname=..." --admin-token-file PATH`, after installing the schema once (`raventree_store::install`). It speaks plain HTTP: keep it on a private network or behind a TLS proxy.
 
+What the first test shows and what it does not: [docs/first-build.md](docs/first-build.md).
+
 ## Limits
 
 `ci/limits.env` caps clean build time, the size of `target/` and the number of dependencies; `ci/limits.sh` measures them and CI fails if they are exceeded. Raising a limit is a change that needs a reason in its commit message.
