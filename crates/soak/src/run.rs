@@ -80,6 +80,7 @@ struct Ctx {
     work2_secret: Secret,
     collector: Address,
     seed: u64,
+    fast: bool,
     ledger: Mutex<Ledger>,
     stop: AtomicBool,
     spawned: Mutex<Vec<JoinHandle<()>>>,
@@ -106,13 +107,15 @@ fn sender(ctx: &Arc<Ctx>, indices: Vec<u64>, total: u64, t0: Instant, duration: 
         let id = TaskId::random();
         let poison = class(ctx.seed, id) == Class::Poison;
         let r = mix(ctx.seed, id, 4);
+        // Later starts reach 20 s ahead and lifetimes 20-40 s; `--fast` shortens both for CI.
+        let (later, base, spread) = if ctx.fast { (5, 8, 7) } else { (20, 20, 21) };
         let start = match r % 100 {
             _ if poison => Start::Now,
             0..=69 => Start::Now,
-            70..=89 => Start::In(Delay::new(1 + (r >> 8) % 20).unwrap()),
-            _ => Start::At(Timestamp::from_micros(now() + (1 + (r >> 8) as i64 % 20) * 1_000_000).unwrap()),
+            70..=89 => Start::In(Delay::new(1 + (r >> 8) % later).unwrap()),
+            _ => Start::At(Timestamp::from_micros(now() + (1 + (r >> 8) as i64 % later as i64) * 1_000_000).unwrap()),
         };
-        let lifetime = if poison { 6 } else { 20 + (r >> 16) % 21 } as u32;
+        let lifetime = if poison { 6 } else { base + (r >> 16) % spread } as u32;
         let t = NewTask {
             id,
             address: home(ctx, id).0,
@@ -369,7 +372,7 @@ fn follow_up(c: &Ctx, t: &WorkerTask) -> Option<NewTask> {
         id,
         address: c.work,
         start: Start::Now,
-        lifetime: Lifetime::new(30).unwrap(),
+        lifetime: Lifetime::new(if c.fast { 12 } else { 30 }).unwrap(),
         expiry_address: c.collector,
         data: Payload::new(json!({"depth": 1})).unwrap(),
         receipt,
@@ -541,6 +544,7 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
         work2_secret: work2.secret.clone(),
         collector: collector.address,
         seed,
+        fast: o.flag("fast"),
         ledger: Mutex::new(Ledger::default()),
         stop: AtomicBool::new(false),
         spawned: Mutex::new(vec![]),
