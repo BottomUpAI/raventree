@@ -25,9 +25,15 @@ pub enum Invalid {
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Invalid::OutOfRange { what, min, max } => write!(f, "{what} must be between {min} and {max}"),
-            Invalid::PayloadTooLarge { bytes } => write!(f, "JSON is {bytes} bytes; the limit is {MAX_PAYLOAD_BYTES}"),
-            Invalid::TooManyFollowUps { count } => write!(f, "{count} follow-ups; the limit is {MAX_FOLLOW_UPS}"),
+            Invalid::OutOfRange { what, min, max } => {
+                write!(f, "{what} must be between {min} and {max}")
+            }
+            Invalid::PayloadTooLarge { bytes } => {
+                write!(f, "JSON is {bytes} bytes; the limit is {MAX_PAYLOAD_BYTES}")
+            }
+            Invalid::TooManyFollowUps { count } => {
+                write!(f, "{count} follow-ups; the limit is {MAX_FOLLOW_UPS}")
+            }
             Invalid::Hex => write!(f, "a secret is exactly 64 hex digits"),
         }
     }
@@ -75,8 +81,14 @@ macro_rules! uuid_type {
         }
     };
 }
-uuid_type!(TaskId, "A task's id. The sender picks it; it is also the idempotency key for the send and for anything the worker does.");
-uuid_type!(Address, "Where tasks are collected. Knowing it lets you send; collecting needs its secret.");
+uuid_type!(
+    TaskId,
+    "A task's id. The sender picks it; it is also the idempotency key for the send and for anything the worker does."
+);
+uuid_type!(
+    Address,
+    "Where tasks are collected. Knowing it lets you send; collecting needs its secret."
+);
 
 impl Address {
     /// Where the notice of an expired notice goes. The schema creates it; an operator issues its secret.
@@ -128,8 +140,14 @@ macro_rules! secret_type {
         }
     };
 }
-secret_type!(Secret, "Lets the holder of an address claim from it. The store keeps only its hash.");
-secret_type!(Receipt, "Chosen by the sender of a task; lets only the sender look the task up. The store keeps only its hash.");
+secret_type!(
+    Secret,
+    "Lets the holder of an address claim from it. The store keeps only its hash."
+);
+secret_type!(
+    Receipt,
+    "Chosen by the sender of a task; lets only the sender look the task up. The store keeps only its hash."
+);
 
 // ---- numbers with limits -----------------------------------------------------------------------
 
@@ -144,7 +162,11 @@ macro_rules! bounded {
                 if ($min..=$max).contains(&n) {
                     Ok($name(n))
                 } else {
-                    Err(Invalid::OutOfRange { what: $what, min: $min as u64, max: $max as u64 })
+                    Err(Invalid::OutOfRange {
+                        what: $what,
+                        min: $min as u64,
+                        max: $max as u64,
+                    })
                 }
             }
             pub fn get(&self) -> $int {
@@ -158,10 +180,38 @@ macro_rules! bounded {
         }
     };
 }
-bounded!(Lifetime, u32, 1, MAX_LIFETIME_SECS, "lifetime in seconds", "How long a task may live after its start: 1 second to 1 hour.");
-bounded!(Lease, u32, 1, MAX_LEASE_SECS, "lease in seconds", "How long a claim lasts unless renewed: 1 second to 1 hour.");
-bounded!(Delay, u64, 0, MAX_DELAY_SECS, "delay in seconds", "How long to wait before a task starts: up to a hundred years.");
-bounded!(Attempt, u32, 1, u32::MAX, "attempt", "Which claim of a task this is, counting from 1.");
+bounded!(
+    Lifetime,
+    u32,
+    1,
+    MAX_LIFETIME_SECS,
+    "lifetime in seconds",
+    "How long a task may live after its start: 1 second to 1 hour."
+);
+bounded!(
+    Lease,
+    u32,
+    1,
+    MAX_LEASE_SECS,
+    "lease in seconds",
+    "How long a claim lasts unless renewed: 1 second to 1 hour."
+);
+bounded!(
+    Delay,
+    u64,
+    0,
+    MAX_DELAY_SECS,
+    "delay in seconds",
+    "How long to wait before a task starts: up to a hundred years."
+);
+bounded!(
+    Attempt,
+    u32,
+    1,
+    u32::MAX,
+    "attempt",
+    "Which claim of a task this is, counting from 1."
+);
 
 /// A moment, in whole microseconds since the Unix epoch, by the store's clock.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Serialize, Deserialize)]
@@ -177,7 +227,9 @@ impl Timestamp {
     }
     /// The local clock. Only for tests and tools on the store's machine; the store uses its own.
     pub fn local_now() -> Self {
-        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock before 1970");
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock before 1970");
         Timestamp(d.as_micros() as i64)
     }
 }
@@ -339,10 +391,18 @@ pub enum SendRefusal {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum SendResult {
-    Accepted { not_before: Timestamp, expires_at: Timestamp },
+    Accepted {
+        not_before: Timestamp,
+        expires_at: Timestamp,
+    },
     /// The same task was accepted before; nothing changed.
-    AlreadyAccepted { not_before: Timestamp, expires_at: Timestamp },
-    Refused { reason: SendRefusal },
+    AlreadyAccepted {
+        not_before: Timestamp,
+        expires_at: Timestamp,
+    },
+    Refused {
+        reason: SendRefusal,
+    },
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -356,7 +416,9 @@ pub enum ClaimResult {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum RenewResult {
-    Renewed { leased_until: Timestamp },
+    Renewed {
+        leased_until: Timestamp,
+    },
     /// The lease has ended, another attempt holds the task, or the task is over.
     Late,
     BadSecret,
@@ -370,7 +432,10 @@ pub enum FinishResult {
     AlreadyFinished,
     Late,
     BadSecret,
-    FollowUpRefused { index: u32, reason: SendRefusal },
+    FollowUpRefused {
+        index: u32,
+        reason: SendRefusal,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -384,11 +449,20 @@ pub enum ExpireResult {
 pub enum LookupResult {
     /// No such task, or not yours.
     NotFound,
-    Scheduled { not_before: Timestamp },
+    Scheduled {
+        not_before: Timestamp,
+    },
     Waiting,
-    Claimed { attempt: Attempt, leased_until: Timestamp },
-    Finished { result: Payload },
-    Expired { notice: TaskId },
+    Claimed {
+        attempt: Attempt,
+        leased_until: Timestamp,
+    },
+    Finished {
+        result: Payload,
+    },
+    Expired {
+        notice: TaskId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -462,11 +536,21 @@ mod tests {
     fn answers_have_a_stable_shape() {
         assert_eq!(serde_json::to_value(ClaimResult::Empty).unwrap(), json!({"result": "empty"}));
         assert_eq!(serde_json::to_value(Expires::Never).unwrap(), json!("never"));
-        assert_eq!(serde_json::to_value(Expires::At(Timestamp::from_micros(5))).unwrap(), json!({"at": 5}));
+        assert_eq!(
+            serde_json::to_value(Expires::At(Timestamp::from_micros(5))).unwrap(),
+            json!({"at": 5})
+        );
         assert_eq!(serde_json::to_value(Start::Now).unwrap(), json!("now"));
         assert_eq!(serde_json::to_value(Start::In(Delay::new(3).unwrap())).unwrap(), json!({"in": 3}));
-        let r: FinishResult = serde_json::from_value(json!({"result": "follow_up_refused", "index": 2, "reason": "unknown_address"})).unwrap();
-        assert_eq!(r, FinishResult::FollowUpRefused { index: 2, reason: SendRefusal::UnknownAddress });
+        let r: FinishResult =
+            serde_json::from_value(json!({"result": "follow_up_refused", "index": 2, "reason": "unknown_address"})).unwrap();
+        assert_eq!(
+            r,
+            FinishResult::FollowUpRefused {
+                index: 2,
+                reason: SendRefusal::UnknownAddress
+            }
+        );
         // An answer this crate does not know is an error, not a guess.
         assert!(serde_json::from_value::<FinishResult>(json!({"result": "maybe"})).is_err());
     }
