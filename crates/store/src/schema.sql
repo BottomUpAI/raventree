@@ -3,6 +3,9 @@
 -- Every operation is one function, so one call is one transaction. Each takes one JSON request and
 -- returns one JSON answer shaped like the Rust enums in raventree-types.
 --
+-- Lines between `--m:name` and `--/m` are places where the first test breaks the store on purpose
+-- (crates/soak/src/mutants.rs); they are plain comments to Postgres.
+--
 -- Rules that must hold are written as constraints and triggers, between the "constraints" markers
 -- below, so a bug in a function turns into a refused transaction instead of a wrong state.
 -- The functions follow the constraints; they do not replace them.
@@ -65,9 +68,11 @@ create table raventree.history (
 
 -- constraints:begin
 alter table raventree.task
+--m:lifetime
   add constraint lifetime check (case kind
     when 'dead' then expires_at = 'infinity'
     else expires_at > not_before and expires_at - not_before <= interval '1 hour' end),
+--/m
   -- 64 KB of compact JSON; jsonb prints a space after each colon and comma, so the backstop is twice that
   add constraint payload check (octet_length(data::text) <= 131072),
   add constraint hashes check (kind <> 'task' or (octet_length(receipt_hash) = 32 and octet_length(request_hash) = 32)),
@@ -162,6 +167,7 @@ begin
   if not found then
     select request_hash, not_before, expires_at into v_old from raventree.history where id = v_id;
   end if;
+--m:send-repeat
   if found then
     if v_old.request_hash = v_hash then
       return jsonb_build_object('result', 'already_accepted',
@@ -169,6 +175,7 @@ begin
     end if;
     return '{"result":"refused","reason":"id_taken"}';
   end if;
+--/m
 
   v_nb := case
     when v_start = '"now"'::jsonb then now()
@@ -214,11 +221,15 @@ begin
   end if;
   with c as (
     select id from raventree.task
+--m:claim-where
     where address = v_addr and visible_at <= now() and expires_at > now()
+--/m
     order by visible_at limit 1
     for update skip locked)
   update raventree.task k
+--m:claim-lease
      set attempt = k.attempt + 1, leased_until = now() + (r->>'lease')::int * interval '1 second'
+--/m
     from c where k.id = c.id
   returning k.* into t;
   if not found then
@@ -271,10 +282,13 @@ begin
     end if;
     return '{"result":"late"}';
   end if;
+--m:finish-late
   if t.attempt <> v_att or t.leased_until <= now() or t.expires_at <= now() then
     return '{"result":"late"}';
   end if;
+--/m
 
+--m:finish-follow-ups
   if jsonb_array_length(r->'follow_ups') > 0 then
     begin
       for fu in select * from jsonb_array_elements(r->'follow_ups') loop
@@ -289,19 +303,23 @@ begin
       return jsonb_build_object('result', 'follow_up_refused', 'index', v_err->'index', 'reason', v_err->'reason');
     end;
   end if;
+--/m
 
+--m:finish-history
   with gone as (delete from raventree.task where id = v_id returning *)
   insert into raventree.history (id, address, kind, not_before, expires_at, expiry_address, data,
                                  receipt_hash, request_hash, attempt, ended_at, outcome, result)
   select id, address, kind, not_before, expires_at, expiry_address, data,
          receipt_hash, request_hash, attempt, now(), 'finished', r->'result'
   from gone;
+--/m
   return '{"result":"finished"}';
 end $$;
 
 -- 5. Expire. Done by the store alone: each due task moves to history and its notice is sent,
--- in one transaction. The notice of a task is a task whose id comes from the expired task's id,
--- so one expiry cannot make two. A notice that expires becomes a dead letter, which never expires.
+-- in one transaction, so a task expires once and has one notice. The notice's id is random, not
+-- derived from the task's: a sender who could predict it could send a task with that id first and
+-- make every expiry after it fail. A notice that expires becomes a dead letter, which never expires.
 create function raventree.expire(p_limit int) returns jsonb language plpgsql as $$
 declare
   t        record;
@@ -309,21 +327,27 @@ declare
   v_n      int := 0;
 begin
   for t in
+--m:expire-due
     select * from raventree.task where expires_at <= now() order by expires_at limit p_limit
+--/m
     for update skip locked
   loop
-    v_notice := md5(t.id::text || '/notice')::uuid;
+    v_notice := gen_random_uuid();
+--m:expire-history
     delete from raventree.task where id = t.id;
     insert into raventree.history (id, address, kind, not_before, expires_at, expiry_address, data,
                                    receipt_hash, request_hash, attempt, ended_at, outcome, notice_id)
     values (t.id, t.address, t.kind, t.not_before, t.expires_at, t.expiry_address, t.data,
             t.receipt_hash, t.request_hash, t.attempt, now(), 'expired', v_notice);
+--/m
+--m:expire-notice
     insert into raventree.task (id, address, kind, not_before, expires_at, expiry_address, data)
     values (v_notice, t.expiry_address,
             case t.kind when 'task' then 'notice' else 'dead' end::raventree.kind,
             now(), case t.kind when 'task' then now() + interval '1 hour' else 'infinity' end,
             '00000000-0000-0000-0000-00000000dead',
             jsonb_build_object('expired', t.id, 'address', t.address, 'attempts', t.attempt));
+--/m
     v_n := v_n + 1;
   end loop;
   return jsonb_build_object('result', 'expired', 'count', v_n);

@@ -472,6 +472,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "raventree-soak"
+version = "0.1.0"
+dependencies = [
+ "postgres",
+ "raventree-client",
+ "raventree-store",
+ "raventree-types",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "raventree-store"
 version = "0.1.0"
 dependencies = [

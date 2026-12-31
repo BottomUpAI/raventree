@@ -1,0 +1,16 @@
+[package]
+name = "raventree-soak"
+description = "The first test: thousands of tasks, workers that misbehave, processes and Postgres killed; and the same test against deliberately broken stores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+raventree-types.workspace = true
+raventree-store.workspace = true
+raventree-client.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+postgres = { version = "0.19", default-features = false, features = ["with-uuid-1"] }
