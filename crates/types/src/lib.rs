@@ -18,6 +18,9 @@ use uuid::Uuid;
 pub enum Invalid {
     OutOfRange { what: &'static str, min: u64, max: u64 },
     PayloadTooLarge { bytes: usize },
+    /// Deeper than [`MAX_JSON_DEPTH`], or a number that would not survive the trip unchanged.
+    PayloadShape(&'static str),
+    TimestampOutOfRange,
     TooManyFollowUps { count: usize },
     Hex,
 }
@@ -31,6 +34,8 @@ impl fmt::Display for Invalid {
             Invalid::PayloadTooLarge { bytes } => {
                 write!(f, "JSON is {bytes} bytes; the limit is {MAX_PAYLOAD_BYTES}")
             }
+            Invalid::PayloadShape(why) => write!(f, "JSON not accepted: {why}"),
+            Invalid::TimestampOutOfRange => write!(f, "a time must lie between 1970 and 2128"),
             Invalid::TooManyFollowUps { count } => {
                 write!(f, "{count} follow-ups; the limit is {MAX_FOLLOW_UPS}")
             }
@@ -45,6 +50,11 @@ pub const MAX_LIFETIME_SECS: u32 = 3600;
 pub const MAX_LEASE_SECS: u32 = 3600;
 pub const MAX_DELAY_SECS: u64 = 100 * 365 * 24 * 3600;
 pub const MAX_FOLLOW_UPS: usize = 16;
+/// The latest moment a timestamp may name (about the year 2128): a hundred years and a bit.
+pub const MAX_TIMESTAMP_MICROS: i64 = 5_000_000_000_000_000;
+/// How deeply JSON may nest. The service's answers wrap a payload in up to three more levels, and
+/// the JSON reader gives up at 128.
+pub const MAX_JSON_DEPTH: usize = 100;
 
 /// Fill `N` bytes from the operating system. Failing to get entropy is not recoverable.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -168,13 +178,23 @@ bounded!(Delay, u64, 0, MAX_DELAY_SECS, "delay in seconds", "How long to wait be
 bounded!(Attempt, u32, 1, u32::MAX, "attempt", "Which claim of a task this is, counting from 1.");
 
 /// A moment, in whole microseconds since the Unix epoch, by the store's clock.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Timestamp(i64);
 
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Timestamp::from_micros(i64::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Timestamp {
-    pub fn from_micros(us: i64) -> Self {
-        Timestamp(us)
+    pub fn from_micros(us: i64) -> Result<Self, Invalid> {
+        if (0..=MAX_TIMESTAMP_MICROS).contains(&us) {
+            Ok(Timestamp(us))
+        } else {
+            Err(Invalid::TimestampOutOfRange)
+        }
     }
     pub fn micros(&self) -> i64 {
         self.0
@@ -194,13 +214,17 @@ pub enum Expires {
     Never,
 }
 
-/// JSON of at most 64 KB.
+/// JSON of at most 64 KB that comes out of the store as it went in: nested at most
+/// [`MAX_JSON_DEPTH`] deep, and every number either a whole number that fits in 64 bits or a decimal
+/// between 1e-6 and 1e15 in size (a larger number would be rounded, or written out in full by
+/// Postgres and so swell past the limit; put such numbers in strings).
 #[derive(Clone, PartialEq, Debug, Serialize)]
 #[serde(transparent)]
 pub struct Payload(Value);
 
 impl Payload {
     pub fn new(v: Value) -> Result<Self, Invalid> {
+        check_shape(&v)?;
         let bytes = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(usize::MAX);
         if bytes > MAX_PAYLOAD_BYTES {
             return Err(Invalid::PayloadTooLarge { bytes });
@@ -214,6 +238,28 @@ impl Payload {
         &self.0
     }
 }
+fn check_shape(v: &Value) -> Result<(), Invalid> {
+    // An explicit stack: a hostile value may be deeper than the real stack allows.
+    let mut stack = vec![(v, 1usize)];
+    while let Some((v, depth)) = stack.pop() {
+        if depth > MAX_JSON_DEPTH {
+            return Err(Invalid::PayloadShape("nested too deeply"));
+        }
+        match v {
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => stack.extend(o.values().map(|x| (x, depth + 1))),
+            Value::Number(n) if n.is_f64() => {
+                let x = n.as_f64().unwrap_or(f64::NAN).abs();
+                if x != 0.0 && !(1e-6..1e15).contains(&x) {
+                    return Err(Invalid::PayloadShape("a number outside 1e-6..1e15 that is not a 64-bit integer; use a string"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl<'de> Deserialize<'de> for Payload {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Payload::new(Value::deserialize(d)?).map_err(serde::de::Error::custom)
@@ -332,12 +378,15 @@ pub struct IssueReq {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SendRefusal {
+    /// Nobody was given this address (or it is the dead-letter address, which only the store sends to).
     UnknownAddress,
     UnknownExpiryAddress,
     /// The id is in use by a different task.
     IdTaken,
     /// The task would already be over.
     AlreadyExpired,
+    /// The start is more than a hundred years away.
+    StartTooFar,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -447,8 +496,29 @@ mod tests {
         assert!(matches!(Payload::new(big.clone()), Err(Invalid::PayloadTooLarge { .. })));
         assert!(serde_json::from_value::<Payload>(big).is_err());
         assert!(Payload::new(json!({"a": "x".repeat(1000)})).is_ok());
+        assert!(Timestamp::from_micros(-1).is_err() && Timestamp::from_micros(MAX_TIMESTAMP_MICROS + 1).is_err());
+        assert!(serde_json::from_value::<Timestamp>(json!(i64::MAX)).is_err());
         let many: Vec<NewTask> = (0..=MAX_FOLLOW_UPS).map(|_| sample()).collect();
         assert!(FollowUps::new(many).is_err());
+    }
+
+    #[test]
+    fn json_that_would_not_come_back_unchanged_is_refused() {
+        let nested = |n: usize| serde_json::from_str::<Value>(&format!("{}{}", "[".repeat(n), "]".repeat(n))).unwrap();
+        assert!(Payload::new(nested(MAX_JSON_DEPTH)).is_ok());
+        assert!(matches!(Payload::new(nested(MAX_JSON_DEPTH + 1)), Err(Invalid::PayloadShape(_))));
+        // A Value built by hand can be deeper than the JSON reader would ever read.
+        let mut deep = Value::Null;
+        for _ in 0..3000 {
+            deep = Value::Array(vec![deep]);
+        }
+        assert!(Payload::new(deep).is_err());
+        for ok in ["0", "42", "-7", "18446744073709551615", "1.5", "0.000001", "999999999999999.0", "0.0"] {
+            assert!(Payload::new(serde_json::from_str(ok).unwrap()).is_ok(), "{ok}");
+        }
+        for bad in ["1e300", "1e-300", "12345678901234567890123", "0.0000001", "1e15", "-1e20"] {
+            assert!(Payload::new(serde_json::from_str(bad).unwrap()).is_err(), "{bad}");
+        }
     }
 
     fn sample() -> NewTask {
@@ -488,7 +558,7 @@ mod tests {
     fn answers_have_a_stable_shape() {
         assert_eq!(serde_json::to_value(ClaimResult::Empty).unwrap(), json!({"result": "empty"}));
         assert_eq!(serde_json::to_value(Expires::Never).unwrap(), json!("never"));
-        assert_eq!(serde_json::to_value(Expires::At(Timestamp::from_micros(5))).unwrap(), json!({"at": 5}));
+        assert_eq!(serde_json::to_value(Expires::At(Timestamp::from_micros(5).unwrap())).unwrap(), json!({"at": 5}));
         assert_eq!(serde_json::to_value(Start::Now).unwrap(), json!("now"));
         assert_eq!(serde_json::to_value(Start::In(Delay::new(3).unwrap())).unwrap(), json!({"in": 3}));
         let r: FinishResult =
