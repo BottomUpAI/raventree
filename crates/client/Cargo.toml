@@ -1,0 +1,13 @@
+[package]
+name = "raventree-client"
+description = "A client for the Raventree service: plain HTTP over a socket, failing over between copies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+raventree-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "raventree-service"
+description = "The one process that touches the database: JSON over HTTP, stateless, as many copies as you like"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+raventree-types.workspace = true
+raventree-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny_http = "0.12"
+
+[dev-dependencies]
+raventree-client.workspace = true
+postgres = { version = "0.19", default-features = false }
