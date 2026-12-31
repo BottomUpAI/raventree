@@ -696,7 +696,14 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
             }
         }
     }
+    // Transactions the database itself refused (its constraints and triggers), as the services logged them.
+    let db_refusals: usize = (0..n_services)
+        .map(|i| {
+            std::fs::read_to_string(out.join(format!("service-{i}.log"))).unwrap_or_default().matches("refused by the database").count()
+        })
+        .sum();
     let summary = json!({
+        "db_refusals_logged": db_refusals,
         "seed": seed, "mutants": names, "constraints_stripped": strip,
         "tasks_sent_by_senders": tasks, "follow_ups_sent_by_finish": ledger.counts.get("follow_ups_sent_by_finish").copied().unwrap_or(0),
         "sent_total_in_ledger": ledger.sent.len(), "finished": ledger_finished.len(), "expired": ledger_expired.len(),
@@ -754,18 +761,27 @@ pub fn mutants(o: &Opts) -> i32 {
             let dir = out.join(format!("{}{}", m.name, if strip { "-bare" } else { "" }));
             let outcome = soak(o, &[m.name], strip, &dir);
             report(&dir, &outcome);
-            let caught = !outcome.violations.is_empty();
-            survivors += !caught as i32;
+            let refusals = outcome.summary["db_refusals_logged"].as_u64().unwrap_or(0);
+            let by_test = !outcome.violations.is_empty();
+            // Not seen by the test, but every wrong transaction was refused by the database's own checks.
+            let by_db = !by_test && refusals > 0;
+            survivors += (!by_test && !by_db) as i32;
             println!(
-                "{} {:>26} constraints {:<7} {} ({} violations) first: {}",
-                if caught { "CAUGHT  " } else { "SURVIVED" },
+                "{} {:>26} constraints {:<7} {} ({} violations, {refusals} refusals by the database) first: {}",
+                if by_test {
+                    "CAUGHT BY TEST    "
+                } else if by_db {
+                    "CAUGHT BY DATABASE"
+                } else {
+                    "SURVIVED          "
+                },
                 m.name,
                 if strip { "removed" } else { "kept" },
                 m.what,
                 outcome.violations.len(),
                 outcome.violations.first().map(|s| s.as_str()).unwrap_or("-")
             );
-            rows.push(json!({"mutant": m.name, "what": m.what, "constraints": if strip {"removed"} else {"kept"}, "caught": caught, "violations": outcome.violations.len(), "first": outcome.violations.first()}));
+            rows.push(json!({"mutant": m.name, "what": m.what, "constraints": if strip {"removed"} else {"kept"}, "caught_by_test": by_test, "caught_by_database": by_db, "db_refusals": refusals, "violations": outcome.violations.len(), "first": outcome.violations.first()}));
         }
     }
     std::fs::create_dir_all(&out).unwrap();
