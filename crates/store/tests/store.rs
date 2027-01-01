@@ -458,3 +458,18 @@ fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(steps, vec![1, 2]);
 }
+
+#[test]
+fn the_undo_of_step_two_puts_the_first_version_back() {
+    let db = Db::new();
+    db.sql().batch_execute(include_str!("../src/steps/0002-undo.sql")).unwrap();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    s.send(&task(a, a, Start::Now, 10)).unwrap();
+    let w = claimed(claim(&mut s, a, &k, 3600));
+    assert!(w.leased_until.micros() > raventree_now_micros(&db) + 3_000_000_000);
+    let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(steps, vec![1]);
+    // and the step goes on again, cleanly
+    db.sql().batch_execute(include_str!("../src/steps/0002-lease-within-life.sql")).unwrap();
+}

@@ -26,8 +26,8 @@ The store also keeps two fields of its own: `leased_until` and `attempt`.
 ## Six operations
 
 1. **Send.** Refused loudly if a field is missing, the expiry is too far ahead, or the address is unknown.
-2. **Claim.** Hands one waiting task to one worker, for a limited time, and never before its start time.
-3. **Renew.** The worker's harness says it is still alive. A missed renewal frees the task, and the attempt number goes up.
+2. **Claim.** Hands one waiting task to one worker, for a limited time (never past the task's own `expires_at`), and never before its start time.
+3. **Renew.** The worker's harness says it is still alive. A renewal never shortens a lease and never takes it past the task's `expires_at`. A missed renewal frees the task, and the attempt number goes up.
 4. **Finish.** Records what became of the task and sends any follow-up tasks, all in one transaction.
 5. **Expire.** Done by the store alone. The task moves to history and a notice goes to its expiry address, in one transaction.
 6. **Look up.** Tells a sender what became of a task it sent: scheduled, waiting, claimed, finished (with its result) or expired.
@@ -52,7 +52,8 @@ Work longer than an hour is the same pattern: one task starts it, and others che
 2. A task leaves the table only in a transaction that records what became of it.
 3. Every task ends exactly once: finished or expired.
 4. An answer from a lease that has ended is refused.
-5. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire, and a person is told.
+5. **A lease never outlasts its task.** The `leased_until` that claim and renew return is the earlier of the lease asked for and the task's `expires_at`. A worker may rely on it: the time it is given is the time it really has, and when it runs out because the task ended, the task is expired, not put back in the queue. (A dead letter has no end, so its lease is as asked.)
+6. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire, and a person is told.
 
 ## What it does not promise
 
