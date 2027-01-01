@@ -447,7 +447,7 @@ fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
     let old = claimed(claim(&mut s, a, &k, 3600));
     assert!(old.leased_until.micros() > raventree_now_micros(&db) + 3_000_000_000, "the first version hands out the hour");
     drop(s);
-    assert_eq!(upgrade(&db.params).unwrap(), vec![2]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3]);
     assert_eq!(upgrade(&db.params).unwrap(), Vec::<i32>::new(), "a second run has nothing to do");
     let mut s = db.store();
     let t = task(a, a, Start::Now, 10);
@@ -456,12 +456,13 @@ fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
     let w = claimed(claim(&mut s, a, &k, 3600));
     assert!(w.leased_until.micros() < raventree_now_micros(&db) + 11_000_000);
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(steps, vec![1, 2]);
+    assert_eq!(steps, vec![1, 2, 3]);
 }
 
 #[test]
 fn the_undo_of_step_two_puts_the_first_version_back() {
     let db = Db::new();
+    db.sql().batch_execute(include_str!("../src/steps/0003-undo.sql")).unwrap(); // undone in reverse order
     db.sql().batch_execute(include_str!("../src/steps/0002-undo.sql")).unwrap();
     let mut s = db.store();
     let (a, k) = address(&mut s);
@@ -472,4 +473,30 @@ fn the_undo_of_step_two_puts_the_first_version_back() {
     assert_eq!(steps, vec![1]);
     // and the step goes on again, cleanly
     db.sql().batch_execute(include_str!("../src/steps/0002-lease-within-life.sql")).unwrap();
+    db.sql().batch_execute(include_str!("../src/steps/0003-renew-within-life.sql")).unwrap();
+}
+
+#[test]
+fn a_renewal_never_returns_a_lease_past_the_tasks_end_even_one_given_before_step_two() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    s.send(&task(a, a, Start::Now, 60)).unwrap();
+    let w = claimed(claim(&mut s, a, &k, 30));
+    // the lease as step 1 would have handed it out: far past the task's end
+    db.sql().batch_execute("update raventree.task set leased_until = expires_at + interval '50 minutes'").unwrap();
+    let r = s.renew(&RenewReq { address: a, secret: k.clone(), id: w.id, attempt: w.attempt, lease: Lease::new(30).unwrap() }).unwrap();
+    match (r, w.expires_at) {
+        (RenewResult::Renewed { leased_until }, Expires::At(ends)) => assert!(leased_until <= ends, "renewed to {leased_until:?}, past the task's end {ends:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_undo_of_step_three_puts_step_twos_renew_back() {
+    let db = Db::new();
+    db.sql().batch_execute(include_str!("../src/steps/0003-undo.sql")).unwrap();
+    let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(steps, vec![1, 2]);
+    db.sql().batch_execute(include_str!("../src/steps/0003-renew-within-life.sql")).unwrap();
 }
