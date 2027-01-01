@@ -9,8 +9,23 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fmt;
 
-/// The schema, as SQL text. Tests that break it on purpose edit this text.
+/// Step 1: the schema as first installed. Never edited once installed anywhere; later changes are numbered steps.
 pub const SCHEMA: &str = include_str!("schema.sql");
+
+/// The steps after the first, in order, each with its number. A step records itself in `raventree.schema_step`
+/// and can be run twice. To change an installed database, add a step here; do not edit an earlier one.
+pub const STEPS: &[(i32, &str)] = &[(2, include_str!("steps/0002-lease-within-life.sql"))];
+
+/// Step 1 and every step after it, as one text: what a new database is given. Tests that break the store
+/// on purpose edit this text.
+pub fn full_schema() -> String {
+    let mut s = SCHEMA.to_string();
+    for (_, step) in STEPS {
+        s.push('\n');
+        s.push_str(step);
+    }
+    s
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -52,6 +67,26 @@ pub fn install(params: &str, schema: &str) -> Result<(), Error> {
     }
     c.batch_execute(schema)?;
     Ok(())
+}
+
+/// Bring an installed database up to date: apply each step it lacks, in order, all in one transaction. Returns the
+/// numbers applied (none if it is current). A database with no `schema_step` table is at step 1.
+pub fn upgrade(params: &str) -> Result<Vec<i32>, Error> {
+    let mut c = Client::connect(params, NoTls)?;
+    let mut tx = c.transaction()?;
+    tx.execute("select pg_advisory_xact_lock(hashtext('raventree.upgrade'))", &[])?;
+    let has_table: bool = tx.query_one("select to_regclass('raventree.schema_step') is not null", &[])?.get(0);
+    if !has_table && !tx.query_one("select to_regnamespace('raventree') is not null", &[])?.get::<_, bool>(0) {
+        return Err(Error::Refused("no raventree schema here: install first".into()));
+    }
+    let have: i32 = if has_table { tx.query_one("select coalesce(max(n), 1) from raventree.schema_step", &[])?.get(0) } else { 1 };
+    let mut done = vec![];
+    for (n, sql) in STEPS.iter().filter(|(n, _)| *n > have) {
+        tx.batch_execute(sql)?;
+        done.push(*n);
+    }
+    tx.commit()?;
+    Ok(done)
 }
 
 /// One connection with the six operations prepared. Not shared between threads: give each its own.

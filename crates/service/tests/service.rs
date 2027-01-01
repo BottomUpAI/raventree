@@ -2,7 +2,7 @@
 
 use postgres::{Client as Pg, NoTls};
 use raventree_client::{Client, Error};
-use raventree_store::{install, SCHEMA};
+use raventree_store::{full_schema, install};
 use raventree_types::*;
 use serde_json::json;
 use std::io::{Read, Write};
@@ -22,7 +22,7 @@ impl Rig {
         let db = format!("rv_{}", TaskId::random().uuid().simple());
         Pg::connect(&format!("{admin} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {db}")).unwrap();
         let params = format!("{admin} dbname={db}");
-        install(&params, SCHEMA).unwrap();
+        install(&params, &full_schema()).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let addr = format!("127.0.0.1:{port}");
         let token = std::env::temp_dir().join(format!("{db}.token"));

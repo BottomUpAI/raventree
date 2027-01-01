@@ -7,7 +7,7 @@ use crate::ledger::{Claim, Ledger, Sent};
 use crate::{conformance, die, mutants, Opts};
 use postgres::{Client as Pg, NoTls};
 use raventree_client::{Client, Error};
-use raventree_store::{install, SCHEMA};
+use raventree_store::{full_schema, install};
 use raventree_types::*;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -480,7 +480,7 @@ pub fn soak(o: &Opts, names: &[&str], strip: bool, out: &Path) -> Outcome {
     let dbname = format!("rv_soak_{}", TaskId::random().uuid().simple());
     Pg::connect(&format!("{pg} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {dbname}")).unwrap();
     let db_params = format!("{pg} dbname={dbname}");
-    let schema = mutants::apply(SCHEMA, names, strip).unwrap_or_else(|e| die(&e));
+    let schema = mutants::apply(&full_schema(), names, strip).unwrap_or_else(|e| die(&e));
     install(&db_params, &schema).unwrap_or_else(|e| die(&e.to_string()));
     // The raw-JSON checks get a database of their own, so what they leave behind is not counted.
     let mut early = vec![];

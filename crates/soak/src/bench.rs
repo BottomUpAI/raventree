@@ -7,7 +7,7 @@
 use crate::{die, Opts};
 use postgres::{Client as Pg, NoTls};
 use raventree_client::Client;
-use raventree_store::{install, Store, SCHEMA};
+use raventree_store::{full_schema, install, Store};
 use raventree_types::*;
 use serde_json::json;
 use std::process::{Child, Command, Stdio};
@@ -50,7 +50,7 @@ fn fresh_db(pg: &str) -> String {
     let name = format!("rv_bench_{}", TaskId::random().uuid().simple());
     Pg::connect(&format!("{pg} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {name}")).unwrap();
     let params = format!("{pg} dbname={name}");
-    install(&params, SCHEMA).unwrap();
+    install(&params, &full_schema()).unwrap();
     params
 }
 

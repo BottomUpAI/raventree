@@ -1,6 +1,6 @@
 //! Ways to break the store on purpose. The first test must fail on every one of them.
 //!
-//! A mutant replaces the text between `--m:marker` and `--/m` in schema.sql. `strip_constraints`
+//! A mutant replaces the text between `--m:marker` and `--/m` in schema.sql or a step. `strip_constraints`
 //! removes the constraints and triggers altogether, to show that the test notices without them:
 //! the database's checks and the test are two locks, and each is shown to hold on its own.
 
@@ -34,13 +34,13 @@ pub const MUTANTS: &[Mutant] = &[
     },
     Mutant {
         name: "not-before-ignored",
-        marker: "claim-where",
+        marker: "claim-where-2",
         replacement: "    where address = v_addr and coalesce(leased_until, '-infinity') <= now() and expires_at > now()\n",
         what: "Claim ignores the start time",
     },
     Mutant {
         name: "lease-not-held",
-        marker: "claim-lease",
+        marker: "claim-lease-2",
         replacement: "     set attempt = k.attempt + 1, leased_until = now()\n",
         what: "Claim gives no lease, so the task is at once claimable again",
     },
@@ -103,11 +103,11 @@ mod tests {
     #[test]
     fn every_mutant_changes_the_schema_and_still_has_its_marker() {
         for m in MUTANTS {
-            let out = apply(raventree_store::SCHEMA, &[m.name], false).unwrap();
-            assert_ne!(out, raventree_store::SCHEMA, "{} changed nothing", m.name);
+            let out = apply(&raventree_store::full_schema(), &[m.name], false).unwrap();
+            assert_ne!(out, raventree_store::full_schema(), "{} changed nothing", m.name);
             assert!(!out.contains(&format!("--m:{}\n", m.marker)));
         }
-        let bare = apply(raventree_store::SCHEMA, &[], true).unwrap();
+        let bare = apply(&raventree_store::full_schema(), &[], true).unwrap();
         assert!(!bare.contains("constraint trigger") && !bare.contains("add constraint"));
         assert!(bare.contains("create function raventree.send"));
     }

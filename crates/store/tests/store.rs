@@ -3,7 +3,7 @@
 //! Each test makes its own database and drops it.
 
 use postgres::{Client, NoTls};
-use raventree_store::{install, Store, SCHEMA};
+use raventree_store::{full_schema, install, upgrade, Store, SCHEMA};
 use raventree_types::*;
 use serde_json::json;
 use std::time::Duration;
@@ -22,7 +22,7 @@ impl Db {
         let mut c = Client::connect(&format!("{admin} dbname=postgres"), NoTls).unwrap();
         c.batch_execute(&format!("create database {name}")).unwrap();
         let params = format!("{admin} dbname={name}");
-        install(&params, SCHEMA).unwrap();
+        install(&params, &full_schema()).unwrap();
         Db { admin, name, params }
     }
     fn store(&self) -> Store {
@@ -383,4 +383,78 @@ fn the_database_refuses_what_the_functions_must_never_do() {
         "alter table raventree.task disable trigger task_update; update raventree.task set leased_until = null, attempt = 3",
         "leased"
     ));
+}
+
+#[test]
+fn a_lease_never_outlives_its_task() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    // Two seconds to live, an hour's lease asked for: claim and renew both stop at the task's end.
+    let t = task(a, a, Start::Now, 2);
+    let RenewSetup { sent_expires } = RenewSetup::send(&mut s, &t);
+    let w = claimed(claim(&mut s, a, &k, 3600));
+    assert_eq!(w.leased_until.micros(), sent_expires, "claim: the lease ends when the task does");
+    let RenewResult::Renewed { leased_until } =
+        s.renew(&RenewReq { address: a, secret: k.clone(), id: w.id, attempt: w.attempt, lease: Lease::new(3600).unwrap() }).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(leased_until.micros(), sent_expires, "renew: the lease ends when the task does");
+    // A short lease is still short, and a renewal still never shortens.
+    let t2 = task(a, a, Start::Now, 60);
+    s.send(&t2).unwrap();
+    let w2 = claimed(claim(&mut s, a, &k, 5));
+    let RenewResult::Renewed { leased_until: l2 } =
+        s.renew(&RenewReq { address: a, secret: k.clone(), id: w2.id, attempt: w2.attempt, lease: Lease::new(1).unwrap() }).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(l2.micros(), w2.leased_until.micros());
+    assert!(l2.micros() < sent_expires + 60_000_000);
+    // After the end the task is expired, not held: a late finish is refused, and the notice goes out.
+    std::thread::sleep(Duration::from_millis(2300));
+    assert_eq!(finish(&mut s, a, &k, &w, vec![]), FinishResult::Late);
+    assert_eq!(s.expire(10).unwrap(), ExpireResult::Expired { count: 1 });
+    assert!(matches!(lookup(&mut s, &t), LookupResult::Expired { .. }));
+}
+
+struct RenewSetup {
+    sent_expires: i64,
+}
+impl RenewSetup {
+    fn send(s: &mut Store, t: &NewTask) -> RenewSetup {
+        let SendResult::Accepted { expires_at, .. } = s.send(t).unwrap() else { panic!() };
+        RenewSetup { sent_expires: expires_at.micros() }
+    }
+}
+
+fn raventree_now_micros(db: &Db) -> i64 {
+    db.sql().query_one("select (extract(epoch from now()) * 1000000)::bigint", &[]).unwrap().get(0)
+}
+
+#[test]
+fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
+    let db = Db::new();
+    // Rebuild the first version: drop and install the bare first schema.
+    let mut c = db.sql();
+    c.batch_execute("drop schema raventree cascade").unwrap();
+    install(&db.params, SCHEMA).unwrap();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let t = task(a, a, Start::Now, 10);
+    s.send(&t).unwrap();
+    let old = claimed(claim(&mut s, a, &k, 3600));
+    assert!(old.leased_until.micros() > raventree_now_micros(&db) + 3_000_000_000, "the first version hands out the hour");
+    drop(s);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![2]);
+    assert_eq!(upgrade(&db.params).unwrap(), Vec::<i32>::new(), "a second run has nothing to do");
+    let mut s = db.store();
+    let t = task(a, a, Start::Now, 10);
+    s.send(&t).unwrap();
+    // the task held before the upgrade keeps its lease (nothing is taken back); the next claim is clamped
+    let w = claimed(claim(&mut s, a, &k, 3600));
+    assert!(w.leased_until.micros() < raventree_now_micros(&db) + 11_000_000);
+    let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(steps, vec![1, 2]);
 }
