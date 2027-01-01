@@ -14,7 +14,8 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 
 /// The steps after the first, in order, each with its number. A step records itself in `raventree.schema_step`
 /// and can be run twice. To change an installed database, add a step here; do not edit an earlier one.
-pub const STEPS: &[(i32, &str)] = &[(2, include_str!("steps/0002-lease-within-life.sql")), (3, include_str!("steps/0003-renew-within-life.sql"))];
+pub const STEPS: &[(i32, &str)] =
+    &[(2, include_str!("steps/0002-lease-within-life.sql")), (3, include_str!("steps/0003-renew-within-life.sql"))];
 
 /// Step 1 and every step after it, as one text: what a new database is given. Tests that break the store
 /// on purpose edit this text.

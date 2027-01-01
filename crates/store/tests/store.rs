@@ -487,7 +487,9 @@ fn a_renewal_never_returns_a_lease_past_the_tasks_end_even_one_given_before_step
     db.sql().batch_execute("update raventree.task set leased_until = expires_at + interval '50 minutes'").unwrap();
     let r = s.renew(&RenewReq { address: a, secret: k.clone(), id: w.id, attempt: w.attempt, lease: Lease::new(30).unwrap() }).unwrap();
     match (r, w.expires_at) {
-        (RenewResult::Renewed { leased_until }, Expires::At(ends)) => assert!(leased_until <= ends, "renewed to {leased_until:?}, past the task's end {ends:?}"),
+        (RenewResult::Renewed { leased_until }, Expires::At(ends)) => {
+            assert!(leased_until <= ends, "renewed to {leased_until:?}, past the task's end {ends:?}")
+        }
         other => panic!("{other:?}"),
     }
 }
