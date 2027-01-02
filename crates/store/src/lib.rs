@@ -77,11 +77,27 @@ pub fn install(params: &str, schema: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// How long an upgrade waits for a lock before it gives up.
+pub const UPGRADE_LOCK_TIMEOUT_SECS: u32 = 3;
+
+fn busy_or(e: postgres::Error, step: i32) -> Error {
+    if e.code().map(|c| c.code()) == Some("55P03") {
+        Error::Unavailable(format!(
+            "step {step} could not get its lock in {UPGRADE_LOCK_TIMEOUT_SECS} seconds (a transaction has been open on raventree.task); nothing was changed; run the upgrade again"
+        ))
+    } else {
+        e.into()
+    }
+}
+
 /// Bring an installed database up to date: apply each step it lacks, in order, all in one transaction. Returns the
 /// numbers applied (none if it is current). A database with no `schema_step` table is at step 1.
 pub fn upgrade(params: &str) -> Result<Vec<i32>, Error> {
     let mut c = Client::connect(params, NoTls)?;
     let mut tx = c.transaction()?;
+    // A step that needs a lock on a table waits for every open write on it to end, and every new write queues behind it.
+    // Three seconds, then give up and change nothing: the caller runs it again.
+    tx.batch_execute(&format!("set local lock_timeout = '{UPGRADE_LOCK_TIMEOUT_SECS}s'"))?;
     tx.execute("select pg_advisory_xact_lock(hashtext('raventree.upgrade'))", &[])?;
     let has_table: bool = tx.query_one("select to_regclass('raventree.schema_step') is not null", &[])?.get(0);
     if !has_table && !tx.query_one("select to_regnamespace('raventree') is not null", &[])?.get::<_, bool>(0) {
@@ -90,7 +106,7 @@ pub fn upgrade(params: &str) -> Result<Vec<i32>, Error> {
     let have: i32 = if has_table { tx.query_one("select coalesce(max(n), 1) from raventree.schema_step", &[])?.get(0) } else { 1 };
     let mut done = vec![];
     for (n, sql) in STEPS.iter().filter(|(n, _)| *n > have) {
-        tx.batch_execute(sql)?;
+        tx.batch_execute(sql).map_err(|e| busy_or(e, *n))?;
         done.push(*n);
     }
     tx.commit()?;
@@ -157,7 +173,15 @@ impl Store {
     /// For the operations added by later steps: not prepared when the connection is made, so that a service newer
     /// than its database can still send, claim and finish, and only these two fail until the step is installed.
     fn call_unprepared<A: DeserializeOwned>(&mut self, sql: &str, req: &(impl Serialize + Sync + fmt::Debug)) -> Result<A, Error> {
-        let row = self.client.query_one(sql, &[&Json(req)])?;
+        let row = self.client.query_one(sql, &[&Json(req)]).map_err(|e| {
+            // "no such function": the database is older than this program. That is the caller's to fix, not a failure of the
+            // connection (which must not be dropped and made again for every such call), and repeating will not help.
+            if e.code().map(|c| c.code()) == Some("42883") {
+                Error::Refused(format!("this database lacks the schema step for {sql}; bring it up to date with `raventree-service --db ... --install-or-upgrade`"))
+            } else {
+                e.into()
+            }
+        })?;
         let Json(answer) = row.try_get::<_, Json<A>>(0)?;
         Ok(answer)
     }

@@ -1,0 +1,574 @@
+//! Tests written to break steps 4 to 7 (send that asks for what exists, peek, ready, recall) and the upgrade that
+//! brings them in: two claimers, a lost answer, a clock that steps back, an upgrade that meets a busy database, a
+//! follow-up that fails, each undo with data in it, a connection that was open before a step. Each one names the
+//! fault it was written for; a test that passed on its first run stays as the evidence that the promise holds.
+//!
+//! Needs RAVENTREE_TEST_DB like `store.rs`.
+
+use postgres::{Client, NoTls};
+use raventree_store::{full_schema, install, upgrade, Store, SCHEMA};
+use raventree_types::*;
+use serde_json::json;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+struct Db {
+    admin: String,
+    name: String,
+    params: String,
+}
+
+impl Db {
+    fn new() -> Db {
+        Db::with(&full_schema())
+    }
+    fn with(schema: &str) -> Db {
+        let admin = std::env::var("RAVENTREE_TEST_DB")
+            .expect("set RAVENTREE_TEST_DB, e.g. \"host=127.0.0.1 port=5432 user=postgres password=...\" (a superuser, no dbname)");
+        let name = format!("rv_{}", TaskId::random().uuid().simple());
+        let mut c = Client::connect(&format!("{admin} dbname=postgres"), NoTls).unwrap();
+        c.batch_execute(&format!("create database {name}")).unwrap();
+        let params = format!("{admin} dbname={name}");
+        install(&params, schema).unwrap();
+        Db { admin, name, params }
+    }
+    fn store(&self) -> Store {
+        Store::connect(&self.params).unwrap()
+    }
+    fn sql(&self) -> Client {
+        Client::connect(&self.params, NoTls).unwrap()
+    }
+}
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Ok(mut c) = Client::connect(&format!("{} dbname=postgres", self.admin), NoTls) {
+            let _ = c.batch_execute(&format!("drop database {} with (force)", self.name));
+        }
+    }
+}
+
+const STEP_FILES: [(i32, &str, &str); 6] = [
+    (2, include_str!("../src/steps/0002-lease-within-life.sql"), include_str!("../src/steps/0002-undo.sql")),
+    (3, include_str!("../src/steps/0003-renew-within-life.sql"), include_str!("../src/steps/0003-undo.sql")),
+    (4, include_str!("../src/steps/0004-send-existing.sql"), include_str!("../src/steps/0004-undo.sql")),
+    (5, include_str!("../src/steps/0005-peek.sql"), include_str!("../src/steps/0005-undo.sql")),
+    (6, include_str!("../src/steps/0006-ready.sql"), include_str!("../src/steps/0006-undo.sql")),
+    (7, include_str!("../src/steps/0007-recall.sql"), include_str!("../src/steps/0007-undo.sql")),
+];
+
+fn undo_text(n: i32) -> &'static str {
+    STEP_FILES.iter().find(|s| s.0 == n).unwrap().2
+}
+fn step_text(n: i32) -> &'static str {
+    STEP_FILES.iter().find(|s| s.0 == n).unwrap().1
+}
+
+fn address(s: &mut Store) -> (Address, Secret) {
+    let (a, k) = (Address::random(), Secret::random());
+    s.issue(a, &k).unwrap();
+    (a, k)
+}
+
+fn task(to: Address, expiry: Address, start: Start, lifetime: u32) -> NewTask {
+    NewTask {
+        id: TaskId::random(),
+        address: to,
+        start,
+        lifetime: Lifetime::new(lifetime).unwrap(),
+        expiry_address: expiry,
+        data: Payload::new(json!({"n": 1})).unwrap(),
+        receipt: Receipt::random(),
+        existing: None,
+    }
+}
+
+fn claim(s: &mut Store, a: Address, k: &Secret, lease: u32) -> ClaimResult {
+    s.claim(&ClaimReq { address: a, secret: k.clone(), lease: Lease::new(lease).unwrap() }).unwrap()
+}
+
+fn finish_req(a: Address, k: &Secret, t: &WorkerTask, follow_ups: Vec<NewTask>) -> FinishReq {
+    FinishReq {
+        address: a,
+        secret: k.clone(),
+        id: t.id,
+        attempt: t.attempt,
+        result: Payload::new(json!({"ok": true})).unwrap(),
+        follow_ups: FollowUps::new(follow_ups).unwrap(),
+    }
+}
+
+fn steps_present(db: &Db) -> Vec<i32> {
+    db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect()
+}
+
+/// Every row of the tables that hold data, as one digest each: what an undo or an upgrade must not change.
+fn digest(c: &mut Client) -> Vec<(String, i64, String)> {
+    ["task", "history", "address"]
+        .iter()
+        .map(|t| {
+            let row = c
+                .query_one(&format!("select count(*), coalesce(md5(string_agg(x::text, '|' order by x.id)), '') from raventree.{t} x"), &[])
+                .unwrap();
+            (t.to_string(), row.get::<_, i64>(0), row.get::<_, String>(1))
+        })
+        .collect()
+}
+
+/// Data in every state the store has: scheduled, waiting, claimed, lapsed (claimed, lease over), finished (with a
+/// follow-up), expired (with its notice), a live notice, and a dead letter. Returns the tasks sent by the test.
+fn every_state(db: &Db) -> Vec<NewTask> {
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let mut sent = vec![];
+    fn put(sent: &mut Vec<NewTask>, s: &mut Store, t: NewTask) {
+        assert!(matches!(s.send(&t).unwrap(), SendResult::Accepted { .. }));
+        sent.push(t);
+    }
+    put(&mut sent, &mut s, task(a, a, Start::In(Delay::new(3600).unwrap()), 60)); // scheduled
+    put(&mut sent, &mut s, task(a, a, Start::In(Delay::new(3600).unwrap()), 60));
+    // claimed, and claimed with the lease over
+    let lapsed = task(a, a, Start::Now, 600);
+    put(&mut sent, &mut s, lapsed.clone());
+    let w = match claim(&mut s, a, &k, 1) {
+        ClaimResult::Claimed { task } => task,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(w.id, lapsed.id);
+    // finished, with one follow-up
+    let fin = task(a, a, Start::Now, 600);
+    let fu = task(a, a, Start::In(Delay::new(1800).unwrap()), 60);
+    put(&mut sent, &mut s, fin.clone());
+    std::thread::sleep(Duration::from_millis(1200)); // `lapsed`'s lease ends; `fin` is the only other waiting task
+    let order = claim(&mut s, a, &k, 60);
+    let first = match order {
+        ClaimResult::Claimed { task } => task,
+        r => panic!("{r:?}"),
+    };
+    // whichever it is, finish the one we hold; keep the lapsed one lapsed by not touching it again
+    let follow = if first.id == fin.id { vec![fu.clone()] } else { vec![] };
+    assert_eq!(s.finish(&finish_req(a, &k, &first, follow)).unwrap(), FinishResult::Finished);
+    if first.id == fin.id {
+        sent.push(fu);
+    }
+    // expired with a notice, and a notice that expires into a dead letter
+    let (b, _kb) = address(&mut s);
+    let short = task(b, a, Start::Now, 1);
+    put(&mut sent, &mut s, short);
+    std::thread::sleep(Duration::from_millis(1300));
+    s.expire(10).unwrap();
+    // an ended notice: claim it at a with a one-second wait is not needed; a live notice is enough, and one dead letter:
+    let dead = task(a, b, Start::Now, 1);
+    put(&mut sent, &mut s, dead);
+    std::thread::sleep(Duration::from_millis(1300));
+    s.expire(10).unwrap();
+    sent
+}
+
+// ---- each undo, with data in it ------------------------------------------------------------------------------
+
+/// Fault looked for: an undo that alters or loses a row, or leaves a function that no longer works on the rows that
+/// are there. Undo every step in reverse with every state present, check the tables are byte-for-byte what they were
+/// and that the old functions still work on them; then go forward again and check the same.
+#[test]
+fn every_undo_with_data_in_it_changes_no_row_and_the_steps_go_on_again() {
+    let db = Db::new();
+    let sent = every_state(&db);
+    let before = digest(&mut db.sql());
+    assert!(before.iter().all(|(_, n, _)| *n > 0), "{before:?}");
+    for n in [7, 6, 5, 4, 3, 2] {
+        db.sql().batch_execute(undo_text(n)).unwrap();
+        assert_eq!(digest(&mut db.sql()), before, "undo {n} changed a row");
+        let mut s = db.store();
+        // the functions that exist after each undo must still answer about the data that is there
+        for t in &sent {
+            let l = s.lookup(&LookupReq { id: t.id, receipt: t.receipt.clone() }).unwrap();
+            assert!(!matches!(l, LookupResult::NotFound), "after undo {n} a task is not found: {:?}", t.id);
+        }
+    }
+    assert_eq!(steps_present(&db), vec![1]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3, 4, 5, 6, 7]);
+    assert_eq!(digest(&mut db.sql()), before, "going forward again changed a row");
+    let mut s = db.store();
+    for t in &sent {
+        match s.recall(&LookupReq { id: t.id, receipt: t.receipt.clone() }).unwrap() {
+            RecallResult::Recalled { data, .. } => assert_eq!(data, t.data),
+            RecallResult::NotFound => panic!("recall lost {:?}", t.id),
+        }
+    }
+}
+
+/// Fault looked for: an undo that is not safe to run twice. psql without `-1` goes on after an error, so a second
+/// run of step 4's undo used to drop the only `send` there was.
+#[test]
+fn an_undo_run_twice_leaves_send_working() {
+    for n in [7, 6, 5, 4, 3, 2] {
+        let db = Db::new();
+        let mut s = db.store();
+        let (a, _k) = address(&mut s);
+        drop(s);
+        // statement by statement, as psql without `-1` does: what matters is what is left
+        for _ in 0..2 {
+            let mut c = db.sql();
+            for n2 in (n..=7).rev() {
+                for stmt in split_statements(undo_text(n2)) {
+                    let _ = c.batch_execute(&stmt);
+                }
+            }
+        }
+        let mut s = db.store();
+        let t = task(a, a, Start::Now, 60);
+        assert!(
+            matches!(s.send(&t), Ok(SendResult::Accepted { .. })),
+            "after undoing from step {n} twice, statement by statement, send no longer works"
+        );
+    }
+}
+
+/// Splits on `;` at the end of a line outside a `$$` body. Enough for the step files, which keep to that shape.
+fn split_statements(sql: &str) -> Vec<String> {
+    let (mut out, mut cur, mut in_body) = (vec![], String::new(), false);
+    for line in sql.lines() {
+        if line.trim_start().starts_with("--") {
+            continue;
+        }
+        cur.push_str(line);
+        cur.push('\n');
+        if line.matches("$$").count() % 2 == 1 {
+            in_body = !in_body;
+        }
+        if !in_body && line.trim_end().ends_with(';') {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+// ---- a connection that was open before the step -----------------------------------------------------------
+
+/// Fault looked for: a service holding prepared statements when step 4 renames `send` (and when its undo renames it
+/// back) calls a function that is no longer the one it meant. Old services stay connected through an upgrade.
+#[test]
+fn a_connection_prepared_before_step_four_keeps_sending_through_the_step_and_its_undo() {
+    let db = Db::with(SCHEMA);
+    db.sql().batch_execute(step_text(2)).unwrap();
+    db.sql().batch_execute(step_text(3)).unwrap();
+    let mut old = db.store(); // prepares `select raventree.send($1)` against step 1's send
+    let (a, k) = address(&mut old);
+    let t = task(a, a, Start::Now, 60);
+    assert!(matches!(old.send(&t).unwrap(), SendResult::Accepted { .. }));
+    assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6, 7]);
+    // the old connection now meets the wrapper
+    assert!(matches!(old.send(&t).unwrap(), SendResult::AlreadyAccepted { .. }));
+    let mut u = task(a, a, Start::Now, 60);
+    assert!(matches!(old.send(&u).unwrap(), SendResult::Accepted { .. }));
+    // and a follow-up through finish, which calls `raventree.send` by name
+    let w = match claim(&mut old, a, &k, 60) {
+        ClaimResult::Claimed { task } => task,
+        r => panic!("{r:?}"),
+    };
+    u = task(a, a, Start::In(Delay::new(60).unwrap()), 60);
+    assert_eq!(old.finish(&finish_req(a, &k, &w, vec![u.clone()])).unwrap(), FinishResult::Finished);
+    // the undo, with that same connection still open
+    for n in [7, 6, 5, 4] {
+        db.sql().batch_execute(undo_text(n)).unwrap();
+    }
+    assert!(matches!(old.send(&t).unwrap(), SendResult::AlreadyAccepted { .. }));
+    assert!(matches!(old.send(&task(a, a, Start::Now, 60)).unwrap(), SendResult::Accepted { .. }));
+    assert!(matches!(old.send(&u).unwrap(), SendResult::AlreadyAccepted { .. }));
+}
+
+// ---- two claimers ------------------------------------------------------------------------------------------
+
+/// Fault looked for: two claimers handed the same task, or a task handed out twice inside one lease.
+#[test]
+fn eight_claimers_never_hold_the_same_task_and_none_is_missed() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let n = 400;
+    let ids: Vec<TaskId> = (0..n)
+        .map(|_| {
+            let t = task(a, a, Start::Now, 600);
+            s.send(&t).unwrap();
+            t.id
+        })
+        .collect();
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (params, k, barrier) = (db.params.clone(), k.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                let mut s = Store::connect(&params).unwrap();
+                barrier.wait();
+                let mut got = vec![];
+                loop {
+                    match s.claim(&ClaimReq { address: a, secret: k.clone(), lease: Lease::new(600).unwrap() }).unwrap() {
+                        ClaimResult::Claimed { task } => got.push((task.id, task.attempt.get())),
+                        ClaimResult::Empty => break,
+                        r => panic!("{r:?}"),
+                    }
+                }
+                got
+            })
+        })
+        .collect();
+    let mut all: Vec<(TaskId, u32)> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    assert_eq!(all.len(), n, "every task claimed once");
+    assert!(all.iter().all(|(_, attempt)| *attempt == 1));
+    all.sort_by_key(|(id, _)| id.uuid());
+    all.dedup_by_key(|(id, _)| id.uuid());
+    assert_eq!(all.len(), n);
+    for id in ids {
+        assert!(all.iter().any(|(i, _)| *i == id));
+    }
+}
+
+/// Fault looked for: `peek`, `ready` or `recall` taking a row lock, a lease or an attempt from a claimer that is
+/// working at the same time. One thread claims and finishes every task while another looks at all of them as fast as
+/// it can; every task must be claimed once, on its first attempt.
+#[test]
+fn peek_ready_and_recall_run_beside_a_claimer_and_take_nothing_from_it() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let sent: Vec<NewTask> = (0..200)
+        .map(|_| {
+            let t = task(a, a, Start::Now, 600);
+            s.send(&t).unwrap();
+            t
+        })
+        .collect();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let looker = {
+        let (params, k, done, sent) = (db.params.clone(), k.clone(), done.clone(), sent.clone());
+        std::thread::spawn(move || {
+            let mut s = Store::connect(&params).unwrap();
+            let mut looks = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                s.peek(&PeekReq { address: a, secret: k.clone(), limit: 50 }).unwrap();
+                s.ready(&ReadyReq { address: a, secret: k.clone() }).unwrap();
+                let t = &sent[looks % sent.len()];
+                s.recall(&LookupReq { id: t.id, receipt: t.receipt.clone() }).unwrap();
+                looks += 1;
+            }
+            looks
+        })
+    };
+    let mut got = vec![];
+    loop {
+        match claim(&mut s, a, &k, 60) {
+            ClaimResult::Claimed { task } => {
+                assert_eq!(task.attempt.get(), 1, "a look counted as an attempt");
+                assert_eq!(s.finish(&finish_req(a, &k, &task, vec![])).unwrap(), FinishResult::Finished);
+                got.push(task.id);
+            }
+            ClaimResult::Empty => break,
+            r => panic!("{r:?}"),
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(looker.join().unwrap() > 0);
+    assert_eq!(got.len(), sent.len());
+}
+
+// ---- a clock that steps back -------------------------------------------------------------------------------
+
+/// Everything the store stores as a time, moved `by` later: what the store would see if its own clock stepped back
+/// by that much (the store reads time only from `now()` and compares it with what it stored). Done with the
+/// triggers off, as an operator repairing a table would.
+fn step_clock_back(db: &Db, secs: i64) {
+    let mut c = db.sql();
+    c.batch_execute(&format!(
+        "set session_replication_role = replica;
+         update raventree.task set not_before = not_before + interval '{secs} seconds',
+           expires_at = case when expires_at = 'infinity' then expires_at else expires_at + interval '{secs} seconds' end,
+           leased_until = leased_until + interval '{secs} seconds';
+         update raventree.history set not_before = not_before + interval '{secs} seconds',
+           expires_at = expires_at + interval '{secs} seconds', ended_at = ended_at + interval '{secs} seconds';
+         set session_replication_role = origin;"
+    ))
+    .unwrap();
+}
+
+/// Promise looked at: a clock that steps back makes everything late and nothing early. A start that has not come is
+/// not claimable; a lease is still a lease; a worker with an old attempt is still refused; nothing expires early;
+/// `ready` and `peek` say the same.
+#[test]
+fn a_clock_that_steps_back_an_hour_hands_out_nothing_early_and_double_holds_nothing() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let waiting = task(a, a, Start::Now, 3000);
+    let later = task(a, a, Start::In(Delay::new(60).unwrap()), 60);
+    let held = task(a, a, Start::Now, 3000);
+    for t in [&waiting, &later, &held] {
+        s.send(t).unwrap();
+    }
+    // `held` is claimed by worker 1 with a lease of 100 seconds
+    let w1 = loop {
+        match claim(&mut s, a, &k, 100) {
+            ClaimResult::Claimed { task } if task.id == held.id => break task,
+            ClaimResult::Claimed { task } => {
+                // put the others back: their lease is 100 s too; that is fine for this test, we only need `held`
+                let _ = task;
+            }
+            r => panic!("{r:?}"),
+        }
+    };
+    step_clock_back(&db, 3600);
+    // nothing is claimable: all three are an hour in the future or leased
+    assert_eq!(claim(&mut s, a, &k, 60), ClaimResult::Empty, "nothing may be handed out early after the clock steps back");
+    match s.ready(&ReadyReq { address: a, secret: k.clone() }).unwrap() {
+        ReadyResult::Ready { ready, next_in, .. } => {
+            assert_eq!(ready, 0);
+            assert!(next_in.unwrap() > 3_000_000_000, "the next is about an hour away: {next_in:?}");
+        }
+        r => panic!("{r:?}"),
+    }
+    // worker 1's lease, by the clock that stepped back, is still ahead of now: it may renew and finish, and no other may hold it
+    assert!(matches!(
+        s.renew(&RenewReq { address: a, secret: k.clone(), id: w1.id, attempt: w1.attempt, lease: Lease::new(100).unwrap() }).unwrap(),
+        RenewResult::Renewed { .. }
+    ));
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 }, "nothing expires early");
+    // and a stale attempt is still refused
+    assert_eq!(
+        s.finish(&finish_req(a, &k, &WorkerTask { attempt: Attempt::new(w1.attempt.get() + 1).unwrap(), ..w1.clone() }, vec![])).unwrap(),
+        FinishResult::Late
+    );
+    assert_eq!(s.finish(&finish_req(a, &k, &w1, vec![])).unwrap(), FinishResult::Finished);
+}
+
+// ---- an upgrade that meets a busy database ----------------------------------------------------------------
+
+/// Fault looked for: `upgrade` waiting for a lock on `task` behind a transaction that will not end, and every
+/// sender and claimer queueing behind the upgrade (Postgres queues lock requests in order). The upgrade must give
+/// up after a few seconds, say so, change nothing, and let the writers through.
+#[test]
+fn an_upgrade_that_cannot_get_its_lock_gives_up_and_does_not_freeze_the_writers() {
+    let db = Db::with(SCHEMA);
+    db.sql().batch_execute(step_text(2)).unwrap();
+    db.sql().batch_execute(step_text(3)).unwrap();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    // a stuck transaction: an insert that is never committed (a service that hung, a psql left open)
+    let mut stuck = db.sql();
+    stuck.batch_execute("begin").unwrap();
+    stuck
+        .batch_execute(&format!(
+            "insert into raventree.task (id, address, not_before, expires_at, expiry_address, data, receipt_hash, request_hash)
+             values (gen_random_uuid(), '{}', now(), now() + interval '10 minutes', '{}', '{{}}', sha256('a'), sha256('b'))",
+            a.uuid(),
+            a.uuid()
+        ))
+        .unwrap();
+    let params = db.params.clone();
+    let up = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let r = upgrade(&params);
+        (r, t0.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(700)); // the upgrade is now waiting for its lock
+                                                    // a sender that has nothing to do with the stuck transaction
+    let t0 = Instant::now();
+    let t = task(a, a, Start::Now, 60);
+    // the sender gives up after 6 s by its own statement_timeout, so that a frozen writer fails the test instead of hanging it
+    let mut s2 = Store::connect(&format!("{} options='-c statement_timeout=6000'", db.params)).unwrap();
+    let sent = s2.send(&t);
+    let waited = t0.elapsed();
+    let _ = k;
+    drop(stuck);
+    let (r, took) = up.join().unwrap();
+    assert!(
+        waited < Duration::from_secs(7),
+        "a sender waited {waited:?} behind the upgrade; the upgrade itself took {took:?} and gave {r:?}; send gave {sent:?}"
+    );
+    assert!(sent.is_ok(), "{sent:?}");
+    assert!(took < Duration::from_secs(10), "the upgrade waited {took:?}");
+    let e = r.expect_err("the upgrade cannot have got its lock").to_string();
+    assert!(e.contains("nothing was changed") && e.contains("again"), "{e}");
+    assert_eq!(steps_present(&db), vec![1, 2, 3], "a failed upgrade changed the database");
+    // once the stuck transaction is gone the same call goes through
+    assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6, 7]);
+}
+
+// ---- a follow-up that fails ------------------------------------------------------------------------------
+
+/// Fault looked for: a follow-up that fails leaving the task finished, or some follow-ups sent, or a reason the
+/// caller cannot read. Each way a follow-up can be refused, at each position.
+#[test]
+fn a_failing_follow_up_finishes_nothing_sends_nothing_and_names_itself() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let (b, _) = address(&mut s);
+    let taken = task(a, a, Start::In(Delay::new(60).unwrap()), 60);
+    s.send(&taken).unwrap();
+    let nowhere = Address::random();
+    let cases: Vec<(&str, NewTask, SendRefusal)> = vec![
+        ("unknown address", task(nowhere, a, Start::Now, 60), SendRefusal::UnknownAddress),
+        ("unknown expiry address", task(a, nowhere, Start::Now, 60), SendRefusal::UnknownExpiryAddress),
+        ("id taken", NewTask { id: taken.id, ..task(a, a, Start::Now, 60) }, SendRefusal::IdTaken),
+        ("too far", task(a, a, Start::At(Timestamp::from_micros(MAX_TIMESTAMP_MICROS).unwrap()), 60), SendRefusal::StartTooFar),
+        (
+            "already expired",
+            task(a, a, Start::At(Timestamp::from_micros(Timestamp::local_now().micros() - 120_000_000).unwrap()), 60),
+            SendRefusal::AlreadyExpired,
+        ),
+    ];
+    for (name, bad, reason) in cases {
+        for position in 0..3 {
+            let work = task(a, a, Start::Now, 600);
+            s.send(&work).unwrap();
+            let w = loop {
+                match claim(&mut s, a, &k, 60) {
+                    ClaimResult::Claimed { task } if task.id == work.id => break task,
+                    ClaimResult::Claimed { .. } => continue,
+                    r => panic!("{name}: {r:?}"),
+                }
+            };
+            let mut fus: Vec<NewTask> = (0..3).map(|_| task(b, a, Start::In(Delay::new(60).unwrap()), 60)).collect();
+            fus[position] = bad.clone();
+            let good: Vec<TaskId> = fus.iter().enumerate().filter(|(i, _)| *i != position).map(|(_, t)| t.id).collect();
+            let r = s.finish(&finish_req(a, &k, &w, fus)).unwrap();
+            assert_eq!(r, FinishResult::FollowUpRefused { index: position as u32, reason }, "{name} at {position}");
+            // nothing was finished, nothing was sent, and the worker can still finish with a good set
+            let mut c = db.sql();
+            let live: i64 = c.query_one("select count(*) from raventree.task where id = $1", &[&w.id.uuid()]).unwrap().get(0);
+            assert_eq!(live, 1, "{name}: the task must still be live");
+            for id in good {
+                let n: i64 = c.query_one("select count(*) from raventree.task where id = $1", &[&id.uuid()]).unwrap().get(0);
+                assert_eq!(n, 0, "{name} at {position}: a follow-up was sent though another was refused");
+            }
+            assert_eq!(s.finish(&finish_req(a, &k, &w, vec![])).unwrap(), FinishResult::Finished);
+        }
+    }
+}
+
+// ---- a lost answer -----------------------------------------------------------------------------------------
+
+/// Fault looked for: the step-4 wrapper answering a repeated send differently depending on whether `existing` was
+/// asked the first time or the second.
+#[test]
+fn a_send_repeated_after_a_lost_answer_is_the_same_with_or_without_asking_for_what_exists() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, _k) = address(&mut s);
+    for first_asks in [false, true] {
+        for second_asks in [false, true] {
+            let mut t = task(a, a, Start::Now, 600);
+            t.existing = first_asks.then_some(Existing::Return);
+            assert!(matches!(s.send(&t).unwrap(), SendResult::Accepted { .. }));
+            let mut again = t.clone();
+            again.existing = second_asks.then_some(Existing::Return);
+            let r = s.send(&again).unwrap();
+            assert!(
+                matches!(r, SendResult::AlreadyAccepted { .. }),
+                "first asks {first_asks}, second asks {second_asks}: the same task sent again must be `already_accepted`, got {r:?}"
+            );
+        }
+    }
+}

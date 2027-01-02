@@ -18,11 +18,14 @@ struct Rig {
 
 impl Rig {
     fn start() -> Rig {
+        Rig::start_with(&full_schema())
+    }
+    fn start_with(schema: &str) -> Rig {
         let admin = std::env::var("RAVENTREE_TEST_DB").expect("set RAVENTREE_TEST_DB (see crates/store/tests/store.rs)");
         let db = format!("rv_{}", TaskId::random().uuid().simple());
         Pg::connect(&format!("{admin} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {db}")).unwrap();
         let params = format!("{admin} dbname={db}");
-        install(&params, &full_schema()).unwrap();
+        install(&params, schema).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let addr = format!("127.0.0.1:{port}");
         let token = std::env::temp_dir().join(format!("{db}.token"));
@@ -266,4 +269,58 @@ fn the_service_peeks_readies_and_answers_an_existing_send() {
     let mut plain = other.clone();
     plain.existing = None;
     assert_eq!(c.send(&plain).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken });
+}
+
+/// Fault looked for: a new service on a database that lacks steps 5 to 7 answering "unavailable, the call may or may not
+/// have happened" (a lie: nothing happened, and repeating will never help) and dropping and remaking its database
+/// connection for every such call. It must say which step is missing, at once, keep its connections, and go on
+/// sending, claiming and finishing.
+#[test]
+fn a_new_service_on_an_older_database_says_what_is_missing_and_still_does_the_old_work() {
+    let old = format!("{}\n{}\n{}", raventree_store::SCHEMA, raventree_store::STEPS[0].1, raventree_store::STEPS[1].1);
+    let rig = Rig::start_with(&old);
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let t = task(a.address, e.address, 30);
+    assert!(matches!(c.send(&t).unwrap(), SendResult::Accepted { .. }));
+    let pids = |rig: &Rig| -> Vec<i32> {
+        let mut pg = Pg::connect(&format!("{} dbname={}", rig.admin, rig.db), NoTls).unwrap();
+        pg.query("select pid from pg_stat_activity where datname = $1 and pid <> pg_backend_pid() order by pid", &[&rig.db])
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    };
+    // let every pool connection be made, then note them
+    for _ in 0..12 {
+        let _ = c.lookup(&LookupReq { id: t.id, receipt: t.receipt.clone() });
+    }
+    let before = pids(&rig);
+    let secret = a.secret.clone();
+    for _ in 0..12 {
+        let t0 = std::time::Instant::now();
+        match c.peek(&PeekReq { address: a.address, secret: secret.clone(), limit: 5 }) {
+            Err(Error::Refused(m)) => assert!(m.contains("schema step") && m.contains("install-or-upgrade"), "{m}"),
+            other => panic!("peek on a database without step 5: {other:?}"),
+        }
+        assert!(matches!(c.ready(&ReadyReq { address: a.address, secret: secret.clone() }), Err(Error::Refused(_))));
+        assert!(matches!(c.recall(&LookupReq { id: t.id, receipt: t.receipt.clone() }), Err(Error::Refused(_))));
+        assert!(matches!(c.wait(&WaitReq { address: a.address, secret: secret.clone(), seconds: 5 }), Err(Error::Refused(_))));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+    assert_eq!(pids(&rig), before, "the service dropped and remade its database connections because of calls the database cannot answer");
+    // the old work goes on
+    let w = match c.claim(&ClaimReq { address: a.address, secret: a.secret.clone(), lease: Lease::new(30).unwrap() }).unwrap() {
+        ClaimResult::Claimed { task } => task,
+        r => panic!("{r:?}"),
+    };
+    let fin = FinishReq {
+        address: a.address,
+        secret: a.secret.clone(),
+        id: w.id,
+        attempt: w.attempt,
+        result: Payload::empty(),
+        follow_ups: FollowUps::default(),
+    };
+    assert_eq!(c.finish(&fin).unwrap(), FinishResult::Finished);
 }

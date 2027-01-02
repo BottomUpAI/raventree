@@ -6,7 +6,9 @@
 -- tell "my own task is there" from "somebody else's task has my id". A send that carries `"existing": "return"`
 -- is answered instead with `exists`: where that task is now (scheduled, waiting, claimed, finished, expired) and
 -- whether the sender holds its receipt (`yours`). Nothing in it is the task's data or result. Nothing is changed,
--- either way. A send without the field is answered as before.
+-- either way. A send without the field is answered as before. The field is not part of what makes two sends "the
+-- same request": it is taken out before the request is hashed, so a send repeated with it, or without it, after a lost
+-- answer is `already_accepted` and never `exists`.
 --
 -- Step 1's `send` stays, renamed, and does the work; the new `send` only looks at its refusal. Follow-ups sent by
 -- `finish` go through the new one too. Safe to run on a live database, in one transaction
@@ -40,7 +42,9 @@ end $$;
 
 create or replace function raventree.send(r jsonb) returns jsonb language plpgsql as $$
 declare
-  v_ans jsonb := raventree._send_plain(r);
+  -- `existing` says what to do about a clash; it is not part of the task, so it is not part of what the store
+  -- compares: the same task sent again is `already_accepted` whether or not either send asked.
+  v_ans jsonb := raventree._send_plain(r - 'existing');
   v_old jsonb;
 begin
 --m:send-existing-4

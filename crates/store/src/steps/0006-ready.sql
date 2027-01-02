@@ -12,6 +12,12 @@
 -- a `wait` open. Senders, follow-ups and expiry notices are all inserts, so one trigger covers them.
 --
 -- Adds one function and one trigger. `0006-undo.sql` drops them.
+--
+-- Creating the trigger needs a lock on `task` that waits for every open write to end, and while it waits every new
+-- write queues behind it. So the step asks for that lock for three seconds only: if something holds a transaction
+-- open on `task`, the step fails, changes nothing, and can be run again.
+
+set local lock_timeout = '3s';
 
 create or replace function raventree.ready(r jsonb) returns jsonb language plpgsql stable as $$
 declare
