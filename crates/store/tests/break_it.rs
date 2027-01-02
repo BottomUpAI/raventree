@@ -47,13 +47,14 @@ impl Drop for Db {
     }
 }
 
-const STEP_FILES: [(i32, &str, &str); 6] = [
+const STEP_FILES: [(i32, &str, &str); 7] = [
     (2, include_str!("../src/steps/0002-lease-within-life.sql"), include_str!("../src/steps/0002-undo.sql")),
     (3, include_str!("../src/steps/0003-renew-within-life.sql"), include_str!("../src/steps/0003-undo.sql")),
     (4, include_str!("../src/steps/0004-send-existing.sql"), include_str!("../src/steps/0004-undo.sql")),
     (5, include_str!("../src/steps/0005-peek.sql"), include_str!("../src/steps/0005-undo.sql")),
     (6, include_str!("../src/steps/0006-ready.sql"), include_str!("../src/steps/0006-undo.sql")),
     (7, include_str!("../src/steps/0007-recall.sql"), include_str!("../src/steps/0007-undo.sql")),
+    (8, include_str!("../src/steps/0008-notices-do-not-lapse.sql"), include_str!("../src/steps/0008-undo.sql")),
 ];
 
 fn undo_text(n: i32) -> &'static str {
@@ -103,11 +104,14 @@ fn steps_present(db: &Db) -> Vec<i32> {
 
 /// Every row of the tables that hold data, as one digest each: what an undo or an upgrade must not change.
 fn digest(c: &mut Client) -> Vec<(String, i64, String)> {
-    ["task", "history", "address"]
+    ["task", "history", "address", "notice_alarm"]
         .iter()
         .map(|t| {
             let row = c
-                .query_one(&format!("select count(*), coalesce(md5(string_agg(x::text, '|' order by x.id)), '') from raventree.{t} x"), &[])
+                .query_one(
+                    &format!("select count(*), coalesce(md5(string_agg(x::text, '|' order by x::text)), '') from raventree.{t} x"),
+                    &[],
+                )
                 .unwrap();
             (t.to_string(), row.get::<_, i64>(0), row.get::<_, String>(1))
         })
@@ -175,7 +179,7 @@ fn every_undo_with_data_in_it_changes_no_row_and_the_steps_go_on_again() {
     let sent = every_state(&db);
     let before = digest(&mut db.sql());
     assert!(before.iter().all(|(_, n, _)| *n > 0), "{before:?}");
-    for n in [7, 6, 5, 4, 3, 2] {
+    for n in [8, 7, 6, 5, 4, 3, 2] {
         db.sql().batch_execute(undo_text(n)).unwrap();
         assert_eq!(digest(&mut db.sql()), before, "undo {n} changed a row");
         let mut s = db.store();
@@ -186,7 +190,7 @@ fn every_undo_with_data_in_it_changes_no_row_and_the_steps_go_on_again() {
         }
     }
     assert_eq!(steps_present(&db), vec![1]);
-    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3, 4, 5, 6, 7]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(digest(&mut db.sql()), before, "going forward again changed a row");
     let mut s = db.store();
     for t in &sent {
@@ -201,7 +205,7 @@ fn every_undo_with_data_in_it_changes_no_row_and_the_steps_go_on_again() {
 /// run of step 4's undo used to drop the only `send` there was.
 #[test]
 fn an_undo_run_twice_leaves_send_working() {
-    for n in [7, 6, 5, 4, 3, 2] {
+    for n in [8, 7, 6, 5, 4, 3, 2] {
         let db = Db::new();
         let mut s = db.store();
         let (a, _k) = address(&mut s);
@@ -209,7 +213,7 @@ fn an_undo_run_twice_leaves_send_working() {
         // statement by statement, as psql without `-1` does: what matters is what is left
         for _ in 0..2 {
             let mut c = db.sql();
-            for n2 in (n..=7).rev() {
+            for n2 in (n..=8).rev() {
                 for stmt in split_statements(undo_text(n2)) {
                     let _ = c.batch_execute(&stmt);
                 }
@@ -259,7 +263,7 @@ fn a_connection_prepared_before_step_four_keeps_sending_through_the_step_and_its
     let (a, k) = address(&mut old);
     let t = task(a, a, Start::Now, 60);
     assert!(matches!(old.send(&t).unwrap(), SendResult::Accepted { .. }));
-    assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6, 7]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6, 7, 8]);
     // the old connection now meets the wrapper
     assert!(matches!(old.send(&t).unwrap(), SendResult::AlreadyAccepted { .. }));
     let mut u = task(a, a, Start::Now, 60);
@@ -483,7 +487,7 @@ fn an_upgrade_that_cannot_get_a_lock_gives_up_changes_nothing_and_holds_no_write
     assert!(e.contains("nothing was changed") && e.contains("again"), "{e}");
     assert_eq!(steps_present(&db), vec![1, 2, 3], "a failed upgrade changed the database");
     // once the stuck transaction is gone the same call goes through
-    assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6, 7]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6, 7, 8]);
 }
 
 // ---- a follow-up that fails ------------------------------------------------------------------------------
@@ -596,9 +600,9 @@ fn a_database_that_does_not_wait_for_the_disk_is_refused_and_only_by_name_can_a_
 fn an_upgrade_after_undoing_a_middle_step_puts_that_step_back() {
     let db = Db::new();
     db.sql().batch_execute(undo_text(4)).unwrap();
-    assert_eq!(steps_present(&db), vec![1, 2, 3, 5, 6, 7]);
+    assert_eq!(steps_present(&db), vec![1, 2, 3, 5, 6, 7, 8]);
     assert_eq!(upgrade(&db.params).unwrap(), vec![4]);
-    assert_eq!(steps_present(&db), vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(steps_present(&db), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     let mut s = db.store();
     let (a, _k) = address(&mut s);
     let t = task(a, a, Start::Now, 60);

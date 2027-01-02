@@ -13,7 +13,7 @@ Run it: `cargo test -p raventree-store --test promises -- --nocapture` (it print
 | 3. Every task ends exactly once | primary key of `history`; `finished_in_time`, `expired_when_due` | finishing after the end; expiring before it; a second finish not recognized |
 | 4. An answer from an ended lease is refused | attempt, lease and end compared in `finish`; `renew` only renews a running lease | each comparison removed |
 | 5. A lease never outlasts its task | `least(…, expires_at)` in claim and renew | each removed |
-| 6. An expiry notice is a task; a dead letter never expires | `expire` and `history_in`; the `lifetime` check | dead letters expiring; a notice sent to the wrong address |
+| 6. An expiry notice is a task, and it never expires; one not finished in an hour makes one dead letter, once | `expire` (step 8) and `history_in`; the `lifetime` check lets a notice have no end; `notice_alarm` (one row per notice) | a notice given an hour; a notice sent to the wrong address; no alarm; an alarm before the hour; an alarm twice |
 | 7. A person is told of a dead letter, and of expiry that has stopped | `raventree-watch` (`crates/watch`), a separate program that must be running, with an alarm command that goes somewhere | `crates/watch/tests/watch.rs`: a store where nothing expires tasks (the canary does not come back), a dead letter, a wrong secret. Not shown: that the alarm command reaches a person |
 | Addresses: knowing one lets you send, not read | `_auth` | `_auth` always true |
 | Receipts: only the sender can look up or recall | `receipt_hash = sha256(receipt)` | each receipt comparison in `lookup` and `recall` removed |

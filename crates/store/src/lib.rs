@@ -21,6 +21,7 @@ pub const STEPS: &[(i32, &str)] = &[
     (5, include_str!("steps/0005-peek.sql")),
     (6, include_str!("steps/0006-ready.sql")),
     (7, include_str!("steps/0007-recall.sql")),
+    (8, include_str!("steps/0008-notices-do-not-lapse.sql")),
 ];
 
 /// Step 1 and every step after it, as one text: what a new database is given. Tests that break the store

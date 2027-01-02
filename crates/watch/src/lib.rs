@@ -68,7 +68,7 @@ impl Finding {
     pub fn say(&self) -> String {
         match self {
             Finding::DeadLetters { count, first_ids } => format!(
-                "Raventree: {count} dead letter(s) wait unread (notices that expired too), first: {}. Read them with peek on the dead-letter address.",
+                "Raventree: {count} dead letter(s) wait unread (each names a notice that nobody finished within an hour, or that expired unfinished), first: {}. Read them with peek on the dead-letter address.",
                 first_ids.join(", ")
             ),
             Finding::CanaryLate { waited_secs } => format!(
