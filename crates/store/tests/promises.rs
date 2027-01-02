@@ -262,7 +262,10 @@ fn notices_never_lapse(db: &Db) -> Result<(), String> {
     };
     let mut c = db.sql();
     let (kind, exp): (String, String) = {
-        let r = ok(c.query_one("select kind::text, expires_at::text from raventree.task where id = $1", &[&notice.uuid()]), "the notice is not a live task")?;
+        let r = ok(
+            c.query_one("select kind::text, expires_at::text from raventree.task where id = $1", &[&notice.uuid()]),
+            "the notice is not a live task",
+        )?;
         (r.get(0), r.get(1))
     };
     expect(kind == "notice", || format!("the notice is a {kind}"))?;
@@ -275,7 +278,8 @@ fn notices_never_lapse(db: &Db) -> Result<(), String> {
     .unwrap();
     // the notice does not end; it tells a person (one dead letter, made by the next promise's rule), and is still a live notice
     ok(s.expire(10), "expire after the days")?;
-    let live: i64 = ok(c.query_one("select count(*) from raventree.task where kind = 'notice' and id = $1", &[&notice.uuid()]), "count")?.get(0);
+    let live: i64 =
+        ok(c.query_one("select count(*) from raventree.task where kind = 'notice' and id = $1", &[&notice.uuid()]), "count")?.get(0);
     expect(live == 1, || "the notice is gone".into())?;
     let w = match claim(&mut s, b, &kb, 30) {
         ClaimResult::Claimed { task } => task,
@@ -317,7 +321,14 @@ fn unread_notice_tells_once(db: &Db) -> Result<(), String> {
     ok(s.expire(10), "expire a third time")?;
     let n = dead(&mut c);
     expect(n == 1, || format!("{n} dead letters for one notice"))?;
-    let named: i64 = ok(c.query_one("select count(*) from raventree.task where kind = 'dead' and data ->> 'expired' = $1 and data ->> 'task' = $2", &[&notice.uuid().to_string(), &t.id.uuid().to_string()]), "count")?.get(0);
+    let named: i64 = ok(
+        c.query_one(
+            "select count(*) from raventree.task where kind = 'dead' and data ->> 'expired' = $1 and data ->> 'task' = $2",
+            &[&notice.uuid().to_string(), &t.id.uuid().to_string()],
+        ),
+        "count",
+    )?
+    .get(0);
     expect(named == 1, || "the dead letter does not name the notice and the task".into())?;
     let w = match claim(&mut s, b, &kb, 30) {
         ClaimResult::Claimed { task } => task,

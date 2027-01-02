@@ -287,7 +287,8 @@ fn a_notice_has_no_end_and_is_never_made_into_a_dead_letter() {
     std::thread::sleep(Duration::from_millis(1100));
     s.expire(100).unwrap();
     let mut c = db.sql();
-    let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    let ends: Vec<String> =
+        c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(ends, vec!["infinity"]);
     // a day and more without a reader: time passes for it, and nothing happens
     // (nothing makes the notice end; the one thing time does is tell a person, once: one dead letter beside it, in the next test)
@@ -310,7 +311,11 @@ fn expired_once(db: &Db, s: &mut Store) -> (TaskId, uuid::Uuid, Address, Secret)
     std::thread::sleep(Duration::from_millis(1100));
     let ExpireResult::Expired { count } = s.expire(100).unwrap();
     assert!(count >= 1);
-    let notice: uuid::Uuid = db.sql().query_one("select id from raventree.task where kind = 'notice' and data ->> 'expired' = $1", &[&t.id.uuid().to_string()]).unwrap().get(0);
+    let notice: uuid::Uuid = db
+        .sql()
+        .query_one("select id from raventree.task where kind = 'notice' and data ->> 'expired' = $1", &[&t.id.uuid().to_string()])
+        .unwrap()
+        .get(0);
     (t.id, notice, e, ek)
 }
 
@@ -397,7 +402,8 @@ fn two_services_expiring_at_once_make_one_dead_letter_each_notice_and_the_second
     let mut second = db.sql();
     second.batch_execute("set statement_timeout = '3s'").unwrap();
     let started = std::time::Instant::now();
-    let r: serde_json::Value = second.query_one("select raventree.expire(100)", &[]).expect("the second expiry waited for the first").get(0);
+    let r: serde_json::Value =
+        second.query_one("select raventree.expire(100)", &[]).expect("the second expiry waited for the first").get(0);
     assert_eq!(r["count"], json!(0));
     assert!(started.elapsed() < Duration::from_secs(2), "the second expiry waited for the first: {:?}", started.elapsed());
     first.batch_execute("commit").unwrap();
@@ -472,7 +478,12 @@ fn a_notice_that_is_finished_leaves_no_pending_row_and_one_that_was_told_keeps_i
     }
     assert_eq!(count(&mut c, "task where kind = 'notice'"), 0);
     s.expire(100).unwrap();
-    let rows: Vec<(uuid::Uuid, String)> = c.query("select notice, state from raventree.notice_alarm order by state", &[]).unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
+    let rows: Vec<(uuid::Uuid, String)> = c
+        .query("select notice, state from raventree.notice_alarm order by state", &[])
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
     assert_eq!(rows.len(), 1, "{rows:?}: the notice that was never told of leaves no row");
     assert!(rows[0].1 == "told" && rows[0].0 == told && rows[0].0 != read, "{rows:?}: the told one keeps its own row");
 }
@@ -516,7 +527,10 @@ fn a_notice_with_an_end_that_a_call_began_before_the_step_made_is_not_made_a_dea
     s.send(&t2).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     s.expire(100).unwrap();
-    let old: uuid::Uuid = c.query_one("select id from raventree.task where kind = 'notice' and data ->> 'expired' = $1", &[&t2.id.uuid().to_string()]).unwrap().get(0);
+    let old: uuid::Uuid = c
+        .query_one("select id from raventree.task where kind = 'notice' and data ->> 'expired' = $1", &[&t2.id.uuid().to_string()])
+        .unwrap()
+        .get(0);
     c.batch_execute(&format!(
         "set session_replication_role = replica; update raventree.task set not_before = now() - interval '1 hour 1 second', expires_at = now() - interval '1 second' where id = '{old}'; set session_replication_role = origin;"
     ))
@@ -525,7 +539,10 @@ fn a_notice_with_an_end_that_a_call_began_before_the_step_made_is_not_made_a_dea
     assert_eq!(count(&mut c, "task where kind = 'dead'"), 1);
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
     let letter: serde_json::Value = c.query_one("select data from raventree.task where kind = 'dead'", &[]).unwrap().get(0);
-    let again: uuid::Uuid = c.query_one("select id from raventree.task where kind = 'notice' and data ->> 'expired' = $1", &[&t2.id.uuid().to_string()]).unwrap().get(0);
+    let again: uuid::Uuid = c
+        .query_one("select id from raventree.task where kind = 'notice' and data ->> 'expired' = $1", &[&t2.id.uuid().to_string()])
+        .unwrap()
+        .get(0);
     assert_eq!(letter["expired"], json!(again.to_string()));
     assert_eq!(letter["task"], json!(t2.id.uuid().to_string()));
 }
@@ -548,12 +565,14 @@ fn a_notice_made_before_step_eight_loses_its_end_at_the_step_and_does_not_lapse(
     std::thread::sleep(Duration::from_millis(1100));
     s.expire(100).unwrap();
     let mut c = db.sql();
-    let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    let ends: Vec<String> =
+        c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_ne!(ends, vec!["infinity"], "step 7 gave the notice an hour");
     // the notice has already waited three hours by the time the step is applied (its start and its end both moved back: the rule of step 7 is kept, and the end is in the past)
     c.batch_execute("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '3 hours', expires_at = expires_at - interval '3 hours' where kind = 'notice'; set session_replication_role = origin;").unwrap();
     assert_eq!(upgrade(&db.params).unwrap(), vec![8]);
-    let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    let ends: Vec<String> =
+        c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(ends, vec!["infinity"]);
     // (the notice has waited three hours already: a person is told, once, and the notice stays)
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
