@@ -1,6 +1,6 @@
 # The Raventree protocol, draft 1
 
-Raventree is poste restante for agents: every message is collected, or it comes home. Agents can't guarantee correctness, so anything that must be right is guaranteed by Rust, by Postgres or by this protocol.
+Raventree is poste restante for agents: every task is collected and finished, or it expires and leaves a notice at an address the sender names. Agents can't guarantee correctness, so anything that must be right is guaranteed by Rust, by Postgres or by this protocol.
 
 ## What belongs here
 
@@ -32,6 +32,16 @@ The store also keeps two fields of its own: `leased_until` and `attempt`.
 5. **Expire.** Done by the store alone. The task moves to history and a notice goes to its expiry address, in one transaction.
 6. **Look up.** Tells a sender what became of a task it sent: scheduled, waiting, claimed, finished (with its result) or expired.
 
+## Four more, added after the first build
+
+These came from the first real user, a work queue, and each is a numbered schema step (`crates/store/src/steps/`, with an undo). None changes the meaning of the six above. Recall is the one that lets the sender, who holds the receipt, act on an expiry notice that came to it.
+
+7. **Send, asking for what exists.** A send may carry `"existing": "return"`. If its id is already used by a *different* request, it is not refused as `id_taken`: the answer is `exists`, with where that task is now (scheduled, waiting, claimed, finished, expired), whether the sender holds its receipt, and its start and end. Never its data or result. The same request again is still `already_accepted`. A follow-up sent by Finish may not ask: the types refuse it, and a raw call that tries is refused as a failed follow-up, with no reason named.
+8. **Peek.** The live tasks at an address, oldest start first, with their data and state, changing nothing: no claim, no lease, no attempt. It takes the address's secret, as Claim does.
+9. **Ready and wait.** How many tasks an address can claim now, and when the next one can (a start that has not come, or a lease that ends before its task does). The service can hold the answer back for up to 30 seconds until something is claimable. A send, a follow-up or an expiry that passed through the service wakes its waiters at once; a task that came in any other way (another copy of the service) is seen within a second, because a waiter asks again at least that often; and a start time falling due wakes it on the store's clock. The answer is a hint to claim, not a promise: Claim decides. There is deliberately no `NOTIFY` from the database: a transaction that notifies takes a lock on the whole database at commit and holds it until the commit is on disk, so sends would commit one at a time (measured with 32 clients: 385 a second became 26).
+
+10. **Recall.** The holder of a task's receipt can read the task back, whatever became of it: its data, its state, how many claims it had, what it was finished with, or the id of its notice. Look up says what became of a task; recall says what it was. Without it, the one who is told of an expiry holds an id, the address and a count of attempts, and nothing else. (A notice goes to the expiry address the sender named; that party has no receipt, so it reads only the notice.)
+
 ## Delays and dependencies
 
 The base knows about start times and nothing about dependencies. Waiting for other tasks is an ordinary task that looks and decides:
@@ -53,10 +63,14 @@ Work longer than an hour is the same pattern: one task starts it, and others che
 3. Every task ends exactly once: finished or expired.
 4. An answer from a lease that has ended is refused.
 5. **A lease never outlasts its task.** The `leased_until` that claim and renew return is the earlier of the lease asked for and the task's `expires_at`. A worker may rely on it: the time it is given is the time it really has, and when it runs out because the task ended, the task is expired, not put back in the queue. (A dead letter has no end, so its lease is as asked.)
-6. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire, and a person is told.
+6. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire.
+7. **A person is told of a dead letter, and of expiry that has stopped, by the watcher and only while it runs.** Nothing in the store does this: a dead letter is a row that waits at its address (`…dead`) until someone issues that address a secret and looks. `raventree-watch` is that someone (`crates/watch`): every minute it sends a task meant to expire and raises an alarm if its notice does not come back, and raises one for any dead letter. It is a separate program: if it is not running, or its alarm command goes nowhere, no one is told.
 
 ## What it does not promise
 
+- That a claim is safe to repeat. If a claim's answer is lost, the task is held by a worker that never saw it until the lease runs out. Claim for a few seconds, save, then renew.
+- That an expiry notice says more than which task expired. It carries the task's id, its address and the number of attempts; the sender reads the task back with Recall.
+- That a renew or finish answered `Late` says why. The lease ended, another attempt holds the task, or the task is over: ask Look up afterwards.
 - That work runs only once. A worker can die after acting and before finishing, so side effects must be idempotent.
 - That work was done well. A sender who cares gives the worker a verifier's address instead of its own.
 - That tasks arrive in order.
@@ -65,7 +79,7 @@ Work longer than an hour is the same pattern: one task starts it, and others che
 
 - One Postgres, whose clock is the only clock.
 - Workers crash, stall, lie and answer twice.
-- A simple watcher runs somewhere else. Each minute it sends a task meant to expire, and raises an alarm if the notice doesn't come back.
+- A simple watcher runs somewhere else (`raventree-watch`). Each minute it sends a task meant to expire, and raises an alarm if the notice doesn't come back.
 
 ## Left to extensions
 

@@ -69,6 +69,12 @@ pub const MUTANTS: &[Mutant] = &[
         what: "A send repeated after a lost answer is refused instead of recognised",
     },
     Mutant {
+        name: "existing-is-part-of-the-request",
+        marker: "send-existing-hashed",
+        replacement: "  v_ans jsonb := raventree._send_plain(r);\n",
+        what: "A send repeated with `existing` switched on or off is a different request: `exists`, not `already_accepted`",
+    },
+    Mutant {
         name: "lifetime-unchecked",
         marker: "lifetime",
         replacement: "  add constraint lifetime check (true),\n",

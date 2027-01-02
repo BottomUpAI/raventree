@@ -24,6 +24,7 @@ fn new_task(to: Address, expiry: Address) -> NewTask {
         expiry_address: expiry,
         data: Payload::empty(),
         receipt: Receipt::random(),
+        existing: None,
     }
 }
 
@@ -75,7 +76,7 @@ struct Setup {
 }
 
 fn setup(params: &str) -> Setup {
-    let mut s = Store::connect(params).unwrap();
+    let mut s = Store::connect_allowing_weak_durability(params).unwrap();
     let (work, expiry) = (Address::random(), Address::random());
     let work_secret = Secret::random();
     s.issue(work, &work_secret).unwrap();
@@ -86,7 +87,7 @@ fn setup(params: &str) -> Setup {
 /// send, claim, finish, each across `threads` connections straight to the store.
 fn store_run(params: &str, n: u64, threads: usize) -> serde_json::Value {
     let su = setup(params);
-    let stores: Vec<Mutex<Store>> = (0..threads).map(|_| Mutex::new(Store::connect(params).unwrap())).collect();
+    let stores: Vec<Mutex<Store>> = (0..threads).map(|_| Mutex::new(Store::connect_allowing_weak_durability(params).unwrap())).collect();
     let send = phase(threads, n, &|t, _| {
         let r = stores[t].lock().unwrap().send(&new_task(su.work, su.expiry)).unwrap();
         assert!(matches!(r, SendResult::Accepted { .. }));
@@ -191,7 +192,7 @@ fn million(params: &str, threads: usize) -> serde_json::Value {
     let su = setup(params);
     let chunk = 100_000u64;
     let chunks = 10;
-    let stores: Vec<Mutex<Store>> = (0..threads).map(|_| Mutex::new(Store::connect(params).unwrap())).collect();
+    let stores: Vec<Mutex<Store>> = (0..threads).map(|_| Mutex::new(Store::connect_allowing_weak_durability(params).unwrap())).collect();
     let mut sql = Pg::connect(params, NoTls).unwrap();
     let (mut sends, mut claims, mut finishes) = (vec![], vec![], vec![]);
     for _ in 0..chunks {
@@ -270,7 +271,7 @@ fn million(params: &str, threads: usize) -> serde_json::Value {
 /// Send rate in three successive runs of 20,000, into whatever the database already holds.
 fn probe(params: &str, threads: usize) -> serde_json::Value {
     let su = setup(params);
-    let stores: Vec<Mutex<Store>> = (0..threads).map(|_| Mutex::new(Store::connect(params).unwrap())).collect();
+    let stores: Vec<Mutex<Store>> = (0..threads).map(|_| Mutex::new(Store::connect_allowing_weak_durability(params).unwrap())).collect();
     let rates: Vec<f64> = (0..3)
         .map(|_| {
             let secs = phase(threads, 20_000, &|t, _| {

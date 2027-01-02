@@ -485,6 +485,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "raventree-watch"
+version = "0.1.0"
+dependencies = [
+ "postgres",
+ "raventree-client",
+ "raventree-store",
+ "raventree-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

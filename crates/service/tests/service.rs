@@ -18,11 +18,14 @@ struct Rig {
 
 impl Rig {
     fn start() -> Rig {
+        Rig::start_with(&full_schema())
+    }
+    fn start_with(schema: &str) -> Rig {
         let admin = std::env::var("RAVENTREE_TEST_DB").expect("set RAVENTREE_TEST_DB (see crates/store/tests/store.rs)");
         let db = format!("rv_{}", TaskId::random().uuid().simple());
         Pg::connect(&format!("{admin} dbname=postgres"), NoTls).unwrap().batch_execute(&format!("create database {db}")).unwrap();
         let params = format!("{admin} dbname={db}");
-        install(&params, &full_schema()).unwrap();
+        install(&params, schema).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let addr = format!("127.0.0.1:{port}");
         let token = std::env::temp_dir().join(format!("{db}.token"));
@@ -71,6 +74,7 @@ fn task(to: Address, expiry: Address, lifetime: u32) -> NewTask {
         expiry_address: expiry,
         data: Payload::new(json!({"hello": "world"})).unwrap(),
         receipt: Receipt::random(),
+        existing: None,
     }
 }
 
@@ -188,4 +192,218 @@ fn requests_that_could_be_read_two_ways_are_refused() {
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
         assert_eq!(answer.matches("HTTP/1.1").count(), 1, "one answer per connection: {answer}");
     }
+}
+
+// ---- peek, ready, wait, existing --------------------------------------------------------------------------------
+
+#[test]
+fn wait_returns_when_something_arrives_or_falls_due_and_not_before_the_time_is_up() {
+    let rig = Rig::start();
+    let slow = Client::new(vec![rig.addr.clone()], Duration::from_secs(30));
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let wait = |seconds: u32| WaitReq { address: a.address, secret: a.secret.clone(), seconds };
+    // nothing will come: it answers when the time is up, not at once and not much later
+    let t0 = std::time::Instant::now();
+    assert_eq!(slow.wait(&wait(1)).unwrap(), ReadyResult::Ready { ready: 0, next_at: None, next_in: None });
+    assert!(t0.elapsed() >= Duration::from_millis(900) && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    // something arrives while it waits: it answers within a moment, far inside the ten seconds
+    let sender = Client::new(vec![rig.addr.clone()], Duration::from_secs(5));
+    let (to, ex) = (a.address, e.address);
+    let th = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        sender.send(&task(to, ex, 30)).unwrap();
+    });
+    let t0 = std::time::Instant::now();
+    assert!(matches!(slow.wait(&wait(10)).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    // a waiter that only asked again would answer at its one-second recheck: this is the service ringing its bell
+    assert!(t0.elapsed() < Duration::from_millis(900), "an arrival woke it after {:?}", t0.elapsed());
+    th.join().unwrap();
+    // it is there now: no waiting at all
+    let t0 = std::time::Instant::now();
+    assert!(matches!(slow.wait(&wait(10)).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    // a task that starts in two seconds: it answers when the task falls due
+    let (b, _) = (c.issue("test-admin-token", None).unwrap(), ());
+    let mut later = task(b.address, e.address, 30);
+    later.start = Start::In(Delay::new(2).unwrap());
+    c.send(&later).unwrap();
+    let t0 = std::time::Instant::now();
+    let w = WaitReq { address: b.address, secret: b.secret.clone(), seconds: 20 };
+    assert!(matches!(slow.wait(&w).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    assert!(t0.elapsed() >= Duration::from_millis(1500) && t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    // a wrong secret is answered at once; a silly time is refused
+    let bad = WaitReq { address: a.address, secret: Secret::random(), seconds: 20 };
+    let t0 = std::time::Instant::now();
+    assert_eq!(slow.wait(&bad).unwrap(), ReadyResult::BadSecret);
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(matches!(slow.wait(&wait(0)), Err(Error::Refused(m)) if m.starts_with("400")));
+    assert!(matches!(slow.wait(&wait(31)), Err(Error::Refused(m)) if m.starts_with("400")));
+}
+
+#[test]
+fn the_service_peeks_readies_and_answers_an_existing_send() {
+    let rig = Rig::start();
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let mut t = task(a.address, e.address, 30);
+    t.existing = Some(Existing::Return);
+    c.send(&t).unwrap();
+    let mut other = t.clone();
+    other.data = Payload::new(json!({"n": 2})).unwrap();
+    assert!(matches!(c.send(&other).unwrap(), SendResult::Exists { state: TaskState::Waiting, yours: true, .. }));
+    assert!(matches!(c.ready(&ReadyReq { address: a.address, secret: a.secret.clone() }).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    match c.peek(&PeekReq { address: a.address, secret: a.secret.clone(), limit: 10 }).unwrap() {
+        PeekResult::Tasks { tasks, total: 1 } => assert_eq!((tasks[0].id, tasks[0].attempt), (t.id, 0)),
+        other => panic!("{other:?}"),
+    }
+    // the look left it unclaimed
+    assert!(matches!(
+        c.claim(&ClaimReq { address: a.address, secret: a.secret.clone(), lease: Lease::new(30).unwrap() }).unwrap(),
+        ClaimResult::Claimed { .. }
+    ));
+    assert!(matches!(
+        c.recall(&LookupReq { id: t.id, receipt: t.receipt.clone() }).unwrap(),
+        RecallResult::Recalled { state: TaskState::Claimed, .. }
+    ));
+    // a send without `existing` is not told anything new
+    let mut plain = other.clone();
+    plain.existing = None;
+    assert_eq!(c.send(&plain).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken });
+}
+
+/// Fault looked for: a new service on a database that lacks steps 5 to 7 answering "unavailable, the call may or may not
+/// have happened" (a lie: nothing happened, and repeating will never help) and dropping and remaking its database
+/// connection for every such call. It must say which step is missing, at once, keep its connections, and go on
+/// sending, claiming and finishing.
+#[test]
+fn a_new_service_on_an_older_database_says_what_is_missing_and_still_does_the_old_work() {
+    let old = format!("{}\n{}\n{}", raventree_store::SCHEMA, raventree_store::STEPS[0].1, raventree_store::STEPS[1].1);
+    let rig = Rig::start_with(&old);
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let t = task(a.address, e.address, 30);
+    assert!(matches!(c.send(&t).unwrap(), SendResult::Accepted { .. }));
+    let pids = |rig: &Rig| -> Vec<i32> {
+        let mut pg = Pg::connect(&format!("{} dbname={}", rig.admin, rig.db), NoTls).unwrap();
+        pg.query("select pid from pg_stat_activity where datname = $1 and pid <> pg_backend_pid() order by pid", &[&rig.db])
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    };
+    // let every pool connection be made, then note them
+    for _ in 0..12 {
+        let _ = c.lookup(&LookupReq { id: t.id, receipt: t.receipt.clone() });
+    }
+    let before = pids(&rig);
+    let secret = a.secret.clone();
+    for _ in 0..12 {
+        let t0 = std::time::Instant::now();
+        match c.peek(&PeekReq { address: a.address, secret: secret.clone(), limit: 5 }) {
+            Err(Error::Refused(m)) => assert!(m.contains("schema step") && m.contains("install-or-upgrade"), "{m}"),
+            other => panic!("peek on a database without step 5: {other:?}"),
+        }
+        assert!(matches!(c.ready(&ReadyReq { address: a.address, secret: secret.clone() }), Err(Error::Refused(_))));
+        assert!(matches!(c.recall(&LookupReq { id: t.id, receipt: t.receipt.clone() }), Err(Error::Refused(_))));
+        assert!(matches!(c.wait(&WaitReq { address: a.address, secret: secret.clone(), seconds: 5 }), Err(Error::Refused(_))));
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+    assert_eq!(pids(&rig), before, "the service dropped and remade its database connections because of calls the database cannot answer");
+    // the old work goes on
+    let w = match c.claim(&ClaimReq { address: a.address, secret: a.secret.clone(), lease: Lease::new(30).unwrap() }).unwrap() {
+        ClaimResult::Claimed { task } => task,
+        r => panic!("{r:?}"),
+    };
+    let fin = FinishReq {
+        address: a.address,
+        secret: a.secret.clone(),
+        id: w.id,
+        attempt: w.attempt,
+        result: Payload::empty(),
+        follow_ups: FollowUps::default(),
+    };
+    assert_eq!(c.finish(&fin).unwrap(), FinishResult::Finished);
+}
+
+/// The service refuses to start on a database that would lose accepted tasks in a crash, and says why.
+#[test]
+fn the_service_will_not_start_on_a_database_that_does_not_wait_for_the_disk() {
+    let rig = Rig::start();
+    let mut admin = Pg::connect(&format!("{} dbname=postgres", rig.admin), NoTls).unwrap();
+    admin.batch_execute(&format!("alter database {} set synchronous_commit = off", rig.db)).unwrap();
+    let params = format!("{} dbname={}", rig.admin, rig.db);
+    let out = Command::new(env!("CARGO_BIN_EXE_raventree-service")).args(["--listen", "127.0.0.1:0", "--db", &params]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("synchronous_commit is off"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A task that did not come in through this service (another copy, a person with psql) is still seen by a waiter, within a
+/// second or so: the store sends no nudge, so the waiter asks again.
+#[test]
+fn a_wait_sees_a_task_that_came_in_another_way_within_a_moment() {
+    let rig = Rig::start();
+    let slow = Client::new(vec![rig.addr.clone()], Duration::from_secs(30));
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let params = format!("{} dbname={}", rig.admin, rig.db);
+    let (to, ex) = (a.address, e.address);
+    let th = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        let mut store = raventree_store::Store::connect(&params).unwrap();
+        store.send(&task(to, ex, 30)).unwrap();
+    });
+    let t0 = std::time::Instant::now();
+    let w = WaitReq { address: a.address, secret: a.secret.clone(), seconds: 20 };
+    assert!(matches!(slow.wait(&w).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    assert!(t0.elapsed() < Duration::from_millis(3500), "{:?}", t0.elapsed());
+    th.join().unwrap();
+}
+
+/// What a stranger meets first: `--help` says what the program does, a wrong flag says so and shows the usage, a connection
+/// string with no database name says what is missing (libpq would otherwise look for a database named after the user), and
+/// `--issue` makes an address without any HTTP or admin token.
+#[test]
+fn the_command_line_explains_itself_and_can_issue_an_address() {
+    let bin = env!("CARGO_BIN_EXE_raventree-service");
+    let run = |args: &[&str]| Command::new(bin).args(args).output().unwrap();
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--install-or-upgrade") && text.contains("--issue") && text.contains("--listen"), "{text}");
+    let wrong = run(&["--listn", "127.0.0.1:1"]);
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("unknown flag --listn")
+            && String::from_utf8_lossy(&wrong.stderr).contains("--install-or-upgrade")
+    );
+    let nameless = run(&["--listen", "127.0.0.1:1", "--db", "host=127.0.0.1 user=x"]);
+    assert_eq!(nameless.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&nameless.stderr).contains("dbname="), "{}", String::from_utf8_lossy(&nameless.stderr));
+    // --issue on a real database
+    let rig = Rig::start();
+    let params = format!("{} dbname={}", rig.admin, rig.db);
+    let issued = run(&["--db", &params, "--issue"]);
+    assert_eq!(issued.status.code(), Some(0), "{}", String::from_utf8_lossy(&issued.stderr));
+    let got: Issued = serde_json::from_slice(&issued.stdout).unwrap();
+    // and the address it made can be used
+    let c = rig.client();
+    let other = c.issue("test-admin-token", None).unwrap();
+    let t = task(got.address, other.address, 30);
+    assert!(matches!(c.send(&t).unwrap(), SendResult::Accepted { .. }));
+    let again = run(&["--db", &params, "--issue", "--address", &got.address.to_string()]);
+    assert_eq!(again.status.code(), Some(0));
+    let new_secret: Issued = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(new_secret.address, got.address);
+    assert!(
+        matches!(
+            c.claim(&ClaimReq { address: got.address, secret: got.secret.clone(), lease: Lease::new(5).unwrap() }).unwrap(),
+            ClaimResult::BadSecret
+        ),
+        "the old secret must stop working when the address is issued again"
+    );
+    assert!(matches!(
+        c.claim(&ClaimReq { address: got.address, secret: new_secret.secret, lease: Lease::new(5).unwrap() }).unwrap(),
+        ClaimResult::Claimed { .. }
+    ));
 }
