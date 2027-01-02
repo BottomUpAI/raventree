@@ -459,17 +459,21 @@ fn a_notice_that_is_finished_leaves_no_pending_row_and_one_that_was_told_keeps_i
     let db = Db::new();
     let mut s = db.store();
     let (_, read, e, ek) = expired_once(&db, &mut s);
-    let (_, told, _, _) = expired_once(&db, &mut s);
+    let (_, told, e2, ek2) = expired_once(&db, &mut s);
     let mut c = db.sql();
     assert_eq!(count(&mut c, "notice_alarm where state = 'pending'"), 2, "a notice is pending from the moment it is made");
     age_notice(&db, told, 90);
     s.expire(100).unwrap();
     assert_eq!(count(&mut c, "notice_alarm where state = 'told'"), 1);
-    let n = claimed(claim(&mut s, e, &ek, 3600));
-    assert_eq!(finish(&mut s, e, &ek, &n, vec![]), FinishResult::Finished);
+    // both notices are finished by their reader: the one that was never told of leaves no row, the one that was keeps its row (it is what says the letter was made)
+    for (a, k) in [(e, &ek), (e2, &ek2)] {
+        let n = claimed(claim(&mut s, a, k, 3600));
+        assert_eq!(finish(&mut s, a, k, &n, vec![]), FinishResult::Finished);
+    }
+    assert_eq!(count(&mut c, "task where kind = 'notice'"), 0);
     s.expire(100).unwrap();
     let rows: Vec<(uuid::Uuid, String)> = c.query("select notice, state from raventree.notice_alarm order by state", &[]).unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
-    assert_eq!(rows.len(), 1, "{rows:?}: the finished notice has no row");
+    assert_eq!(rows.len(), 1, "{rows:?}: the notice that was never told of leaves no row");
     assert!(rows[0].1 == "told" && rows[0].0 == told && rows[0].0 != read, "{rows:?}: the told one keeps its own row");
 }
 

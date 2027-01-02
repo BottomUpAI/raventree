@@ -104,9 +104,11 @@ begin
   end loop;
 
   -- A notice that was finished no longer waits to be told of.
+  -- (at most `p_limit` of them, so that the health check, which asks for none, does none of this)
   delete from raventree.notice_alarm
    where notice in (select a.notice from raventree.notice_alarm a
                      where a.state = 'pending' and not exists (select 1 from raventree.task n where n.id = a.notice)
+                     limit p_limit
                        for update skip locked);
 
   -- A notice that has waited an hour tells a person, once. The notice is not touched: it stays for its reader.
