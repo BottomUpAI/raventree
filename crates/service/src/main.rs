@@ -46,25 +46,65 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+const USAGE: &str = "raventree-service: the one process that touches the database.
+
+  raventree-service --listen 127.0.0.1:8480 --db \"host=... user=... dbname=...\" [--admin-token-file PATH] [--threads 16]
+      run the service (plain HTTP: keep it on a private network or behind a TLS proxy)
+  raventree-service --db \"...\" --install-or-upgrade
+      make the schema in an empty database, or apply the steps an older one lacks; prints what it did and exits (safe to run twice)
+  raventree-service --db \"...\" --issue [--address UUID]
+      make an address (or give UUID a new secret) and print {\"address\": ..., \"secret\": ...} as JSON; the secret is shown once
+  raventree-service --help
+
+--db is a libpq-style string and must name a database (dbname=...): create an empty one first (createdb, or `create database raventree`).
+";
+
 fn config() -> Config {
     let mut args = std::env::args().skip(1).peekable();
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        std::process::exit(0);
+    }
+    let db_flag = || {
+        let db = std::env::args().skip_while(|a| a != "--db").nth(1).unwrap_or_else(|| die("--db is required (see --help)"));
+        if !db.contains("dbname") {
+            die("--db must name a database with dbname=... (without it libpq looks for one named after the user); make an empty one first");
+        }
+        db
+    };
     if std::env::args().skip(1).any(|a| a == "--install-or-upgrade") {
-        let db = std::env::args().skip_while(|a| a != "--db").nth(1).unwrap_or_else(|| die("--db is required"));
-        match raventree_store::install_or_upgrade(&db) {
+        match raventree_store::install_or_upgrade(&db_flag()) {
             Ok(done) => println!("raventree-service: schema steps applied: {done:?}"),
             Err(e) => die(&e.to_string()),
         }
         std::process::exit(0);
     }
+    if std::env::args().skip(1).any(|a| a == "--issue") {
+        let address = std::env::args().skip_while(|a| a != "--address").nth(1).map(|a| {
+            serde_json::from_str::<Address>(&format!("\"{a}\""))
+                .unwrap_or_else(|_| die("--address is a UUID, for example 2b0c6e1e-36f2-4c0c-9c63-5a2a1f1b7a10"))
+        });
+        let (address, secret) = (address.unwrap_or_else(Address::random), Secret::random());
+        let mut store = Store::connect(&db_flag()).unwrap_or_else(|e| die(&e.to_string()));
+        store.issue(address, &secret).unwrap_or_else(|e| die(&e.to_string()));
+        println!("{}", json(&Issued { address, secret }));
+        std::process::exit(0);
+    }
     let (mut listen, mut db, mut token_file, mut threads) = (None, None, None, 16);
     while let Some(flag) = args.next() {
+        if !["--listen", "--db", "--admin-token-file", "--threads"].contains(&flag.as_str()) {
+            die(&format!("unknown flag {flag}\n\n{USAGE}"));
+        }
         let value = args.next().unwrap_or_else(|| die(&format!("{flag} needs a value")));
         match flag.as_str() {
             "--listen" => listen = Some(value),
+            "--db" if !value.contains("dbname") => {
+                die("--db must name a database with dbname=... (without it libpq looks for one named after the user); make an empty one first")
+            }
             "--db" => db = Some(value),
             "--admin-token-file" => token_file = Some(value),
             "--threads" => threads = value.parse().unwrap_or_else(|_| die("--threads is a number")),
-            _ => die(&format!("unknown flag {flag}")),
+            _ => die(&format!("unknown flag {flag}\n\n{USAGE}")),
         }
     }
     let admin_token = token_file.map(|f| {
@@ -72,8 +112,8 @@ fn config() -> Config {
         t.trim().as_bytes().to_vec()
     });
     Config {
-        listen: listen.unwrap_or_else(|| die("--listen is required")),
-        db: db.unwrap_or_else(|| die("--db is required")),
+        listen: listen.unwrap_or_else(|| die("--listen is required (see --help)")),
+        db: db.unwrap_or_else(|| die("--db is required (see --help)")),
         admin_token,
         threads,
     }

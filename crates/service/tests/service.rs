@@ -358,3 +358,45 @@ fn a_wait_sees_a_task_that_came_in_another_way_within_a_moment() {
     assert!(t0.elapsed() < Duration::from_millis(3500), "{:?}", t0.elapsed());
     th.join().unwrap();
 }
+
+/// What a stranger meets first: `--help` says what the program does, a wrong flag says so and shows the usage, a connection
+/// string with no database name says what is missing (libpq would otherwise look for a database named after the user), and
+/// `--issue` makes an address without any HTTP or admin token.
+#[test]
+fn the_command_line_explains_itself_and_can_issue_an_address() {
+    let bin = env!("CARGO_BIN_EXE_raventree-service");
+    let run = |args: &[&str]| Command::new(bin).args(args).output().unwrap();
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--install-or-upgrade") && text.contains("--issue") && text.contains("--listen"), "{text}");
+    let wrong = run(&["--listn", "127.0.0.1:1"]);
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("unknown flag --listn") && String::from_utf8_lossy(&wrong.stderr).contains("--install-or-upgrade"));
+    let nameless = run(&["--listen", "127.0.0.1:1", "--db", "host=127.0.0.1 user=x"]);
+    assert_eq!(nameless.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&nameless.stderr).contains("dbname="), "{}", String::from_utf8_lossy(&nameless.stderr));
+    // --issue on a real database
+    let rig = Rig::start();
+    let params = format!("{} dbname={}", rig.admin, rig.db);
+    let issued = run(&["--db", &params, "--issue"]);
+    assert_eq!(issued.status.code(), Some(0), "{}", String::from_utf8_lossy(&issued.stderr));
+    let got: Issued = serde_json::from_slice(&issued.stdout).unwrap();
+    // and the address it made can be used
+    let c = rig.client();
+    let other = c.issue("test-admin-token", None).unwrap();
+    let t = task(got.address, other.address, 30);
+    assert!(matches!(c.send(&t).unwrap(), SendResult::Accepted { .. }));
+    let again = run(&["--db", &params, "--issue", "--address", &got.address.to_string()]);
+    assert_eq!(again.status.code(), Some(0));
+    let new_secret: Issued = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(new_secret.address, got.address);
+    assert!(matches!(
+        c.claim(&ClaimReq { address: got.address, secret: got.secret.clone(), lease: Lease::new(5).unwrap() }).unwrap(),
+        ClaimResult::BadSecret
+    ), "the old secret must stop working when the address is issued again");
+    assert!(matches!(
+        c.claim(&ClaimReq { address: got.address, secret: new_secret.secret, lease: Lease::new(5).unwrap() }).unwrap(),
+        ClaimResult::Claimed { .. }
+    ));
+}
