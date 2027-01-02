@@ -2,7 +2,6 @@
 //! one call is one transaction; this crate sends the request, reads the answer into the enum from
 //! `raventree-types`, and says whether the failure was the caller's or the database's.
 
-use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::Json;
 use postgres::{Client, NoTls, Statement};
 use raventree_types::*;
@@ -80,10 +79,12 @@ pub fn install(params: &str, schema: &str) -> Result<(), Error> {
 /// How long an upgrade waits for a lock before it gives up.
 pub const UPGRADE_LOCK_TIMEOUT_SECS: u32 = 3;
 
+/// Any statement of the upgrade that gives up on a lock (`step` names it, or 0 for the look at which steps are there).
 fn busy_or(e: postgres::Error, step: i32) -> Error {
     if e.code().map(|c| c.code()) == Some("55P03") {
+        let what = if step == 0 { "the upgrade".to_string() } else { format!("step {step}") };
         Error::Unavailable(format!(
-            "step {step} could not get its lock in {UPGRADE_LOCK_TIMEOUT_SECS} seconds (a transaction has been open on raventree.task); nothing was changed; run the upgrade again"
+            "{what} could not get its lock in {UPGRADE_LOCK_TIMEOUT_SECS} seconds (another transaction holds a lock it needs); nothing was changed; run the upgrade again"
         ))
     } else {
         e.into()
@@ -99,11 +100,15 @@ pub fn upgrade(params: &str) -> Result<Vec<i32>, Error> {
     // Three seconds, then give up and change nothing: the caller runs it again.
     tx.batch_execute(&format!("set local lock_timeout = '{UPGRADE_LOCK_TIMEOUT_SECS}s'"))?;
     tx.execute("select pg_advisory_xact_lock(hashtext('raventree.upgrade'))", &[])?;
-    let has_table: bool = tx.query_one("select to_regclass('raventree.schema_step') is not null", &[])?.get(0);
+    let has_table: bool = tx.query_one("select to_regclass('raventree.schema_step') is not null", &[]).map_err(|e| busy_or(e, 0))?.get(0);
     if !has_table && !tx.query_one("select to_regnamespace('raventree') is not null", &[])?.get::<_, bool>(0) {
         return Err(Error::Refused("no raventree schema here: install first".into()));
     }
-    let have: i32 = if has_table { tx.query_one("select coalesce(max(n), 1) from raventree.schema_step", &[])?.get(0) } else { 1 };
+    let have: i32 = if has_table {
+        tx.query_one("select coalesce(max(n), 1) from raventree.schema_step", &[]).map_err(|e| busy_or(e, 0))?.get(0)
+    } else {
+        1
+    };
     let mut done = vec![];
     for (n, sql) in STEPS.iter().filter(|(n, _)| *n > have) {
         tx.batch_execute(sql).map_err(|e| busy_or(e, *n))?;
@@ -264,29 +269,5 @@ impl Store {
     pub fn issue(&mut self, address: Address, secret: &Secret) -> Result<(), Error> {
         self.client.execute(&self.stmts[Op::Issue as usize], &[&address.uuid(), &secret.to_hex()])?;
         Ok(())
-    }
-}
-
-/// A connection that only listens for arrivals (step 6). A nudge, not a message: a missed one costs time only.
-pub struct Listener(Client);
-
-impl Listener {
-    pub fn connect(params: &str) -> Result<Listener, Error> {
-        let mut c = Client::connect(params, NoTls)?;
-        c.batch_execute("listen raventree_arrival")?;
-        Ok(Listener(c))
-    }
-    /// The addresses of tasks that arrived, or none if `wait` passed first.
-    pub fn arrivals(&mut self, wait: std::time::Duration) -> Result<Vec<String>, Error> {
-        let mut out = vec![];
-        let mut ns = self.0.notifications();
-        let first = ns.timeout_iter(wait).next()?.map(|n| n.payload().to_string());
-        if let Some(first) = first {
-            out.push(first);
-            while let Some(n) = ns.iter().next()? {
-                out.push(n.payload().to_string());
-            }
-        }
-        Ok(out)
     }
 }

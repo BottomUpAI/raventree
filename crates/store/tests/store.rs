@@ -3,7 +3,7 @@
 //! Each test makes its own database and drops it.
 
 use postgres::{Client, NoTls};
-use raventree_store::{full_schema, install, upgrade, Listener, Store, SCHEMA};
+use raventree_store::{full_schema, install, upgrade, Store, SCHEMA};
 use raventree_types::*;
 use serde_json::json;
 use std::time::Duration;
@@ -626,25 +626,20 @@ fn peek_shows_what_waits_and_claims_nothing() {
 }
 
 #[test]
-fn ready_says_how_many_can_be_claimed_and_when_the_next_can_and_an_arrival_is_announced() {
+fn ready_says_how_many_can_be_claimed_and_when_the_next_can() {
     let db = Db::new();
     let mut s = db.store();
     let (a, k) = address(&mut s);
     let ready = |s: &mut Store, secret: &Secret| s.ready(&ReadyReq { address: a, secret: secret.clone() }).unwrap();
     assert_eq!(ready(&mut s, &k), ReadyResult::Ready { ready: 0, next_at: None, next_in: None });
     assert_eq!(ready(&mut s, &Secret::random()), ReadyResult::BadSecret);
-    let mut listener = Listener::connect(&db.params).unwrap();
     s.send(&task(a, a, Start::In(Delay::new(120).unwrap()), 60)).unwrap();
-    assert_eq!(listener.arrivals(Duration::from_secs(5)).unwrap(), vec![a.uuid().to_string()], "an arrival is announced with its address");
     match ready(&mut s, &k) {
         ReadyResult::Ready { ready: 0, next_at: Some(_), next_in: Some(n) } => assert!((100_000_000..=120_000_000).contains(&n), "{n}"),
         other => panic!("{other:?}"),
     }
     s.send(&task(a, a, Start::Now, 60)).unwrap();
     assert!(matches!(ready(&mut s, &k), ReadyResult::Ready { ready: 1, .. }));
-    // nothing arrives: the listener waits its time and says none
-    listener.arrivals(Duration::from_millis(10)).unwrap();
-    assert!(listener.arrivals(Duration::from_millis(200)).unwrap().is_empty());
     // a lease that ends before the task does is a moment to come back; one that ends with it is not
     let w = claimed(claim(&mut s, a, &k, 30));
     match ready(&mut s, &k) {
@@ -667,13 +662,12 @@ fn ready_says_how_many_can_be_claimed_and_when_the_next_can_and_an_arrival_is_an
         ReadyResult::Ready { ready: 0, next_in: Some(n), .. } => assert!((1_000_000..=5_000_000).contains(&n), "{n}"),
         other => panic!("{other:?}"),
     }
-    // an expiry notice is an arrival too
+    // an expiry notice is a task at the expiry address, and `ready` counts it
     let (b, _) = address(&mut s);
     s.send(&task(b, a, Start::Now, 1)).unwrap();
-    listener.arrivals(Duration::from_millis(200)).unwrap();
     std::thread::sleep(Duration::from_millis(1300));
     s.expire(10).unwrap();
-    assert_eq!(listener.arrivals(Duration::from_secs(2)).unwrap(), vec![a.uuid().to_string()]);
+    assert!(matches!(ready(&mut s, &k), ReadyResult::Ready { ready: 1, .. }));
 }
 
 #[test]

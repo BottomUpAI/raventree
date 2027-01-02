@@ -416,6 +416,33 @@ fn looking_changes_nothing(db: &Db) -> Result<(), String> {
     }
 }
 
+/// A send never takes a lock that every other committing send must wait for. `NOTIFY` does: a transaction that notifies takes a
+/// database-wide lock at commit and holds it until the commit is on disk, so sends run one at a time. (Measured on step 6 as first
+/// written: 32 clients sending went from 385 to 26 a second.) Nothing in the schema may notify or take an advisory lock.
+fn commits_do_not_queue_behind_each_other(db: &Db) -> Result<(), String> {
+    let mut c = db.sql();
+    let bad: Vec<String> = c
+        .query(
+            "select p.oid::regprocedure::text from pg_proc p
+              where p.pronamespace = 'raventree'::regnamespace and (p.prosrc ilike '%pg_notify%' or p.prosrc ilike '%notify %' or p.prosrc ilike '%pg_advisory%')",
+            &[],
+        )
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    expect(bad.is_empty(), || format!("functions that notify or lock the whole database: {bad:?}"))?;
+    let t: i64 = c
+        .query_one(
+            "select count(*) from pg_trigger where tgrelid in ('raventree.task'::regclass, 'raventree.history'::regclass) and not tgisinternal
+               and tgname not in ('task_update', 'history_frozen', 'task_in', 'task_out', 'history_in')",
+            &[],
+        )
+        .map_err(|e| e.to_string())?
+        .get(0);
+    expect(t == 0, || format!("{t} triggers on the task tables beyond the rules"))
+}
+
 // ---- the registry ------------------------------------------------------------------------------------------
 
 const PROMISES: &[Promise] = &[
@@ -532,6 +559,19 @@ const PROMISES: &[Promise] = &[
         made_true_by: "`_existing` builds its answer from state and times only; `SendResult::Exists` has no data field.",
         check: exists_never_shows_data,
         breaks: &[Break { name: "exists-shows-the-data", function: "_existing", from: "return jsonb_build_object('result', 'exists', 'yours', coalesce(t.receipt_hash = p_receipt, false),", to: "return jsonb_build_object('result', 'exists', 'data', t.data, 'yours', coalesce(t.receipt_hash = p_receipt, false),", also: None }],
+    },
+    Promise {
+        id: "commits",
+        says: "Sends and finishes from many clients commit in parallel: nothing in the store takes a lock that all of them wait for.",
+        made_true_by: "There is no `NOTIFY`, no advisory lock and no trigger on the task tables beyond the rules; a waiting worker is woken by the service, and polls at most a second.",
+        check: commits_do_not_queue_behind_each_other,
+        breaks: &[Break {
+            name: "a-notify-trigger-on-every-insert",
+            function: "",
+            from: "create or replace function raventree.ready(",
+            to: "create function raventree._arrived() returns trigger language plpgsql as $$ begin perform pg_notify('raventree_arrival', new.address::text); return null; end $$;\ncreate trigger task_arrived after insert on raventree.task for each row execute function raventree._arrived();\ncreate or replace function raventree.ready(",
+            also: None,
+        }],
     },
     Promise {
         id: "look",

@@ -15,7 +15,7 @@
 //! connection reads and checks the whole request against a deadline, and only then hands the typed
 //! request to a small pool of threads that own database connections.
 
-use raventree_store::{Error as StoreError, Listener, Store};
+use raventree_store::{Error as StoreError, Store};
 use raventree_types::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -102,12 +102,14 @@ struct Arrivals {
     bell: Condvar,
 }
 
-/// The longest a waiter sleeps without asking again, so a missed nudge (a dropped listener) costs this much and no more.
 /// Waits that may be open at once; the rest of the connections stay for sends, claims and finishes, so a crowd of idle
 /// consumers cannot keep the sends that would wake them from being accepted.
 const MAX_WAITERS: usize = 128;
 
-const WAIT_RECHECK: Duration = Duration::from_secs(5);
+/// The longest a waiter sleeps without asking the store again. A task that came in through this copy of the service rings the
+/// bell and wakes its waiters at once; one that came in any other way (another copy, a person with psql) is seen within this.
+/// There is no `NOTIFY`: see step 6.
+const WAIT_RECHECK: Duration = Duration::from_secs(1);
 
 type Reply = (u16, String);
 
@@ -125,17 +127,16 @@ fn main() {
         die(&why);
     }
     eprintln!("raventree-service: listening on {}", cfg.listen);
+    let arrivals = Arc::new(Arrivals::default());
     let (tx, rx) = sync_channel::<Work>(cfg.threads * 4);
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..cfg.threads {
         let (rx, db) = (rx.clone(), cfg.db.clone());
-        std::thread::spawn(move || database_worker(&rx, &db));
+        let arrivals = arrivals.clone();
+        std::thread::spawn(move || database_worker(&rx, &db, &arrivals));
     }
-    let db = cfg.db.clone();
-    std::thread::spawn(move || expire_forever(&db));
-    let arrivals = Arc::new(Arrivals::default());
     let (db, a) = (cfg.db.clone(), arrivals.clone());
-    std::thread::spawn(move || listen_forever(&db, &a));
+    std::thread::spawn(move || expire_forever(&db, &a));
     let live = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
@@ -153,10 +154,17 @@ fn main() {
 
 // ---- database side -----------------------------------------------------------------------------------
 
-fn database_worker(rx: &Mutex<Receiver<Work>>, db: &str) {
+fn database_worker(rx: &Mutex<Receiver<Work>>, db: &str, arrivals: &Arrivals) {
     let mut store: Option<Store> = None;
     loop {
         let Ok(work) = rx.lock().unwrap().recv() else { return };
+        // who may now have something to claim, if this call is accepted: the address a task was sent to, and the addresses of a
+        // finish's follow-ups
+        let rings: Vec<String> = match &work.job {
+            Job::Send(q) => vec![q.address.uuid().to_string()],
+            Job::Finish(q) => q.follow_ups.tasks().iter().map(|t| t.address.uuid().to_string()).collect(),
+            _ => vec![],
+        };
         let r = step(&mut store, db, |s| match work.job {
             Job::Health => s.expire(0).map(|_| json(&"ok")),
             Job::Send(q) => s.send(&q).map(|a| json(&a)),
@@ -172,6 +180,9 @@ fn database_worker(rx: &Mutex<Receiver<Work>>, db: &str) {
                 s.issue(address, &secret).map(|_| json(&Issued { address, secret }))
             }
         });
+        if r.is_ok() {
+            rings.iter().for_each(|a| ring(arrivals, Some(a)));
+        }
         let _ = work.reply.send(match r {
             Ok(body) => (200, body),
             Err(StoreError::Refused(m)) => (422, error_body(&m)),
@@ -192,11 +203,18 @@ fn error_body(msg: &str) -> String {
 }
 
 /// Expire what is due, in batches; many copies may do this at once (each takes different rows).
-fn expire_forever(db: &str) {
+fn expire_forever(db: &str, arrivals: &Arrivals) {
     let mut store: Option<Store> = None;
     loop {
         let pause = match step(&mut store, db, |s| s.expire(100)) {
-            Ok(ExpireResult::Expired { count }) if count >= 100 => Duration::ZERO,
+            Ok(ExpireResult::Expired { count }) if count >= 100 => {
+                ring(arrivals, None);
+                Duration::ZERO
+            }
+            Ok(ExpireResult::Expired { count }) if count > 0 => {
+                ring(arrivals, None); // each expiry is a notice at some address
+                Duration::from_millis(200)
+            }
             Ok(_) => Duration::from_millis(200),
             Err(e) => {
                 eprintln!("raventree-service: expire: {e}");
@@ -204,30 +222,6 @@ fn expire_forever(db: &str) {
             }
         };
         std::thread::sleep(pause);
-    }
-}
-
-/// Listen for arrivals and ring the bell. On (re)connecting, ring for everyone: a nudge may have been lost meanwhile.
-fn listen_forever(db: &str, arrivals: &Arrivals) {
-    loop {
-        match Listener::connect(db) {
-            Err(e) => {
-                eprintln!("raventree-service: listen: {e}");
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            Ok(mut l) => {
-                ring(arrivals, None);
-                loop {
-                    match l.arrivals(Duration::from_secs(30)) {
-                        Ok(who) => who.iter().for_each(|a| ring(arrivals, Some(a))),
-                        Err(e) => {
-                            eprintln!("raventree-service: listen: {e}");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

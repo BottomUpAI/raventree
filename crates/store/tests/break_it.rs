@@ -444,27 +444,19 @@ fn a_clock_that_steps_back_an_hour_hands_out_nothing_early_and_double_holds_noth
 
 // ---- an upgrade that meets a busy database ----------------------------------------------------------------
 
-/// Fault looked for: `upgrade` waiting for a lock on `task` behind a transaction that will not end, and every
-/// sender and claimer queueing behind the upgrade (Postgres queues lock requests in order). The upgrade must give
-/// up after a few seconds, say so, change nothing, and let the writers through.
+/// Fault looked for: `upgrade` waiting for ever for a lock held by a transaction that never ends, and (as the first draft of
+/// step 6 did, with a trigger on `task`) every sender queueing behind it. No step locks `task` now; what is left to guard is the
+/// upgrade itself: it gives up after a few seconds, says so, changes nothing, and can be run again. Writers are not held.
 #[test]
-fn an_upgrade_that_cannot_get_its_lock_gives_up_and_does_not_freeze_the_writers() {
+fn an_upgrade_that_cannot_get_a_lock_gives_up_changes_nothing_and_holds_no_writer() {
     let db = Db::with(SCHEMA);
     db.sql().batch_execute(step_text(2)).unwrap();
     db.sql().batch_execute(step_text(3)).unwrap();
     let mut s = db.store();
-    let (a, k) = address(&mut s);
-    // a stuck transaction: an insert that is never committed (a service that hung, a psql left open)
+    let (a, _k) = address(&mut s);
+    // a stuck transaction holding the table the steps record themselves in
     let mut stuck = db.sql();
-    stuck.batch_execute("begin").unwrap();
-    stuck
-        .batch_execute(&format!(
-            "insert into raventree.task (id, address, not_before, expires_at, expiry_address, data, receipt_hash, request_hash)
-             values (gen_random_uuid(), '{}', now(), now() + interval '10 minutes', '{}', '{{}}', sha256('a'), sha256('b'))",
-            a.uuid(),
-            a.uuid()
-        ))
-        .unwrap();
+    stuck.batch_execute("begin; lock table raventree.schema_step in access exclusive mode").unwrap();
     let params = db.params.clone();
     let up = std::thread::spawn(move || {
         let t0 = Instant::now();
@@ -472,21 +464,15 @@ fn an_upgrade_that_cannot_get_its_lock_gives_up_and_does_not_freeze_the_writers(
         (r, t0.elapsed())
     });
     std::thread::sleep(Duration::from_millis(700)); // the upgrade is now waiting for its lock
-                                                    // a sender that has nothing to do with the stuck transaction
-    let t0 = Instant::now();
-    let t = task(a, a, Start::Now, 60);
-    // the sender gives up after 6 s by its own statement_timeout, so that a frozen writer fails the test instead of hanging it
+                                                    // a sender, which has nothing to do with the stuck transaction, is not held by the waiting upgrade
     let mut s2 = Store::connect(&format!("{} options='-c statement_timeout=6000'", db.params)).unwrap();
-    let sent = s2.send(&t);
+    let t0 = Instant::now();
+    let sent = s2.send(&task(a, a, Start::Now, 60));
     let waited = t0.elapsed();
-    let _ = k;
-    drop(stuck);
     let (r, took) = up.join().unwrap();
-    assert!(
-        waited < Duration::from_secs(7),
-        "a sender waited {waited:?} behind the upgrade; the upgrade itself took {took:?} and gave {r:?}; send gave {sent:?}"
-    );
+    drop(stuck);
     assert!(sent.is_ok(), "{sent:?}");
+    assert!(waited < Duration::from_secs(2), "a sender waited {waited:?} behind the upgrade");
     assert!(took < Duration::from_secs(10), "the upgrade waited {took:?}");
     let e = r.expect_err("the upgrade cannot have got its lock").to_string();
     assert!(e.contains("nothing was changed") && e.contains("again"), "{e}");

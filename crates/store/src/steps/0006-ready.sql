@@ -1,4 +1,4 @@
--- Step 6: a worker can ask when there will be something to claim, and is told when something arrives.
+-- Step 6: a worker can ask when there will be something to claim.
 --
 -- Every consumer had to poll, or run on a timer, because the store could not say "nothing now, but at this time".
 -- `ready` answers for one address: how many tasks can be claimed now, and when the next one becomes claimable (a start
@@ -7,17 +7,13 @@
 -- It changes nothing and takes the address's secret, as claim does. The answer is a hint to look, not a
 -- promise: another worker may claim first, and a claim is still what decides.
 --
--- A task arriving at an address also sends `raventree_arrival` with the address as its text, at commit. It
--- is only a nudge: a listener that misses one loses nothing but time, and asks `ready`. The service uses it to hold
--- a `wait` open. Senders, follow-ups and expiry notices are all inserts, so one trigger covers them.
+-- There is no nudge from the database. An earlier draft of this step sent `NOTIFY` from a trigger on every insert, and a
+-- transaction that notifies takes a lock on the whole database at commit and holds it until the commit is on disk, so every
+-- send waited for every other: 32 clients sending went from 385 a second to 26 (measured; see the test
+-- `commits_do_not_queue_behind_each_other`). A waiting worker is woken by the service when a send, a finish with follow-ups or
+-- an expiry passed through it, and otherwise asks `ready` again within a second.
 --
--- Adds one function and one trigger. `0006-undo.sql` drops them.
---
--- Creating the trigger needs a lock on `task` that waits for every open write to end, and while it waits every new
--- write queues behind it. So the step asks for that lock for three seconds only: if something holds a transaction
--- open on `task`, the step fails, changes nothing, and can be run again.
-
-set local lock_timeout = '3s';
+-- Adds one function and nothing else: no table lock, no trigger. `0006-undo.sql` drops it.
 
 create or replace function raventree.ready(r jsonb) returns jsonb language plpgsql stable as $$
 declare
@@ -34,13 +30,5 @@ begin
   return jsonb_build_object('result', 'ready', 'ready', v_n, 'next_at', raventree._us(v_next),
     'next_in', (extract(epoch from (v_next - now())) * 1000000)::bigint);
 end $$;
-
-create or replace function raventree._arrived() returns trigger language plpgsql as $$
-begin
-  perform pg_notify('raventree_arrival', new.address::text);
-  return null;
-end $$;
-drop trigger if exists task_arrived on raventree.task;
-create trigger task_arrived after insert on raventree.task for each row execute function raventree._arrived();
 
 insert into raventree.schema_step (n) values (6) on conflict do nothing;

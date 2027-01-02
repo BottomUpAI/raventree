@@ -336,3 +336,25 @@ fn the_service_will_not_start_on_a_database_that_does_not_wait_for_the_disk() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("synchronous_commit is off"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A task that did not come in through this service (another copy, a person with psql) is still seen by a waiter, within a
+/// second or so: the store sends no nudge, so the waiter asks again.
+#[test]
+fn a_wait_sees_a_task_that_came_in_another_way_within_a_moment() {
+    let rig = Rig::start();
+    let slow = Client::new(vec![rig.addr.clone()], Duration::from_secs(30));
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let params = format!("{} dbname={}", rig.admin, rig.db);
+    let (to, ex) = (a.address, e.address);
+    let th = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        let mut store = raventree_store::Store::connect(&params).unwrap();
+        store.send(&task(to, ex, 30)).unwrap();
+    });
+    let t0 = std::time::Instant::now();
+    let w = WaitReq { address: a.address, secret: a.secret.clone(), seconds: 20 };
+    assert!(matches!(slow.wait(&w).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    assert!(t0.elapsed() < Duration::from_millis(3500), "{:?}", t0.elapsed());
+    th.join().unwrap();
+}
