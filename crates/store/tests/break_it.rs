@@ -461,18 +461,20 @@ fn an_upgrade_that_cannot_get_a_lock_gives_up_changes_nothing_and_holds_no_write
     let up = std::thread::spawn(move || {
         let t0 = Instant::now();
         let r = upgrade(&params);
-        (r, t0.elapsed())
+        (r, t0.elapsed(), Instant::now())
     });
     std::thread::sleep(Duration::from_millis(700)); // the upgrade is now waiting for its lock
                                                     // a sender, which has nothing to do with the stuck transaction, is not held by the waiting upgrade
     let mut s2 = Store::connect(&format!("{} options='-c statement_timeout=6000'", db.params)).unwrap();
     let t0 = Instant::now();
     let sent = s2.send(&task(a, a, Start::Now, 60));
+    let sent_at = Instant::now();
     let waited = t0.elapsed();
-    let (r, took) = up.join().unwrap();
+    let (r, took, upgrade_ended) = up.join().unwrap();
     drop(stuck);
     assert!(sent.is_ok(), "{sent:?}");
-    assert!(waited < Duration::from_secs(2), "a sender waited {waited:?} behind the upgrade");
+    // a sender that was held would be let go only when the upgrade gave up
+    assert!(sent_at + Duration::from_millis(300) < upgrade_ended, "a sender waited {waited:?} behind the upgrade, and was let go only as it ended");
     assert!(took < Duration::from_secs(10), "the upgrade waited {took:?}");
     let e = r.expect_err("the upgrade cannot have got its lock").to_string();
     assert!(e.contains("nothing was changed") && e.contains("again"), "{e}");
@@ -581,4 +583,105 @@ fn a_database_that_does_not_wait_for_the_disk_is_refused_and_only_by_name_can_a_
     assert!(raventree_store::weak_durability("on", "on", "on").is_none());
     assert!(raventree_store::weak_durability("off", "on", "on").unwrap().contains("fsync is off"));
     assert!(raventree_store::weak_durability("on", "on", "off").unwrap().contains("full_page_writes is off"));
+}
+
+// ---- found by the reviews of this work --------------------------------------------------------------------
+
+/// Fault looked for: an undo of a middle step takes that step's row away and leaves the higher ones; an upgrade that only
+/// looked at the highest row would say "nothing to do" and leave `existing` dead.
+#[test]
+fn an_upgrade_after_undoing_a_middle_step_puts_that_step_back() {
+    let db = Db::new();
+    db.sql().batch_execute(undo_text(4)).unwrap();
+    assert_eq!(steps_present(&db), vec![1, 2, 3, 5, 6, 7]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![4]);
+    assert_eq!(steps_present(&db), vec![1, 2, 3, 4, 5, 6, 7]);
+    let mut s = db.store();
+    let (a, _k) = address(&mut s);
+    let t = task(a, a, Start::Now, 60);
+    s.send(&t).unwrap();
+    let mut other = t.clone();
+    other.data = Payload::new(json!({"different": true})).unwrap();
+    other.existing = Some(Existing::Return);
+    assert!(matches!(s.send(&other).unwrap(), SendResult::Exists { .. }));
+}
+
+/// Fault looked for: a send that asks for what exists, sent to a database before step 4, is hashed with the field in it;
+/// after the upgrade the same bytes sent again would be a different request from the first. It is not sent there.
+#[test]
+fn a_send_that_asks_for_what_exists_is_refused_before_step_four_and_a_plain_repeat_is_recognised_after() {
+    let db = Db::with(SCHEMA);
+    let mut s = db.store();
+    let (a, _k) = address(&mut s);
+    let t = task(a, a, Start::Now, 60);
+    let mut asking = t.clone();
+    asking.existing = Some(Existing::Return);
+    match s.send(&asking) {
+        Err(raventree_store::Error::Refused(m)) => assert!(m.contains("step 4"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(s.send(&t).unwrap(), SendResult::Accepted { .. }));
+    upgrade(&db.params).unwrap();
+    assert!(matches!(s.send(&t).unwrap(), SendResult::AlreadyAccepted { .. }));
+    assert!(matches!(s.send(&asking).unwrap(), SendResult::AlreadyAccepted { .. }));
+}
+
+/// Fault looked for: a task whose end is infinity (a dead letter) described in an answer that cannot carry it, so that the
+/// store's own answer did not decode. It is refused as `id_taken`, as before.
+#[test]
+fn a_send_that_asks_for_what_exists_is_not_described_a_dead_letter() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, _k) = address(&mut s);
+    let mut c = db.sql();
+    let dead = TaskId::random();
+    c.batch_execute(&format!(
+        "set session_replication_role = replica; \
+         insert into raventree.task (id, address, not_before, expires_at, data, expiry_address, kind, request_hash, receipt_hash) \
+         select '{}', '{}', now(), 'infinity', '{{}}', '{}', 'dead', '\\x00', '\\x00';",
+        dead.uuid(),
+        a.uuid(),
+        a.uuid()
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let mut t = task(a, a, Start::Now, 60);
+    t.id = dead;
+    t.existing = Some(Existing::Return);
+    assert!(matches!(s.send(&t).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken }));
+}
+
+/// Fault looked for: two sends of one id at once, the second asking what exists. Whichever wins, the loser must be told
+/// `exists` (not `id_taken`, which it opted out of) even though the winner committed after the loser began.
+#[test]
+fn a_send_that_asks_is_told_exists_when_the_winner_commits_after_it_began() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, _k) = address(&mut s);
+    let t = task(a, a, Start::Now, 60);
+    let mut loser = t.clone();
+    loser.data = Payload::new(json!({"different": true})).unwrap();
+    loser.receipt = Receipt::random();
+    loser.existing = Some(Existing::Return);
+    let mut winner = db.sql();
+    winner.batch_execute("begin").unwrap();
+    winner.query_one("select raventree.send($1)", &[&postgres::types::Json(&t)]).unwrap();
+    let params = db.params.clone();
+    let h = std::thread::spawn(move || Store::connect(&params).unwrap().send(&loser));
+    std::thread::sleep(Duration::from_millis(700));
+    winner.batch_execute("commit").unwrap();
+    let r = h.join().unwrap().unwrap();
+    assert!(matches!(r, SendResult::Exists { yours: false, .. }), "{r:?}");
+}
+
+/// Fault looked for: the first promise checked only when a connection is made, while a reload can change the settings under
+/// an open one. `check_durability` looks again.
+#[test]
+fn a_store_can_look_again_at_the_settings_that_keep_a_task_through_a_crash() {
+    let db = Db::new();
+    let mut s = db.store();
+    assert!(s.check_durability().is_ok());
+    let mut admin = Client::connect(&format!("{} dbname=postgres", db.admin), NoTls).unwrap();
+    admin.batch_execute(&format!("alter database {} set synchronous_commit = off", db.name)).unwrap();
+    let mut weak = Store::connect_allowing_weak_durability(&db.params).unwrap();
+    assert!(matches!(weak.check_durability(), Err(raventree_store::Error::Refused(m)) if m.contains("synchronous_commit is off")));
 }

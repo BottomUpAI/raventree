@@ -4,7 +4,7 @@ Poste restante for agents: a small, durable task store on Postgres. Every task i
 
 **Status: a first build.** The store, the six operations, a small service and a client exist and have been tested hard, once, on one machine (see below). They are not ready for production. Start with [PROTOCOL.md](PROTOCOL.md), which is the specification.
 
-Software agents hand work to one another, and the work gets lost: a worker dies, a note goes to a queue nobody reads, a job says it succeeded and didn't. Raventree makes one narrow promise about that. A task leaves the store only in a transaction that records what became of it, and a task nobody finishes is returned to its sender.
+Software agents hand work to one another, and the work gets lost: a worker dies, a note goes to a queue nobody reads, a job says it succeeded and didn't. Raventree makes one narrow promise about that. A task leaves the store only in a transaction that records what became of it, and a task nobody finishes expires and leaves a notice at the address its sender named (what makes a person look at that address is not built yet).
 
 It is not a workflow language, an event stream or an agent framework. Those can be built on top.
 

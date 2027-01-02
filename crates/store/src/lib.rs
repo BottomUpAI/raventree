@@ -104,13 +104,15 @@ pub fn upgrade(params: &str) -> Result<Vec<i32>, Error> {
     if !has_table && !tx.query_one("select to_regnamespace('raventree') is not null", &[])?.get::<_, bool>(0) {
         return Err(Error::Refused("no raventree schema here: install first".into()));
     }
-    let have: i32 = if has_table {
-        tx.query_one("select coalesce(max(n), 1) from raventree.schema_step", &[]).map_err(|e| busy_or(e, 0))?.get(0)
+    // Every step the table does not list, not only those above the highest: an undo of a middle step takes its row away
+    // and must be made good again. (Steps are safe to run twice, and are run in order.)
+    let have: Vec<i32> = if has_table {
+        tx.query("select n from raventree.schema_step", &[]).map_err(|e| busy_or(e, 0))?.iter().map(|r| r.get(0)).collect()
     } else {
-        1
+        vec![1]
     };
     let mut done = vec![];
-    for (n, sql) in STEPS.iter().filter(|(n, _)| *n > have) {
+    for (n, sql) in STEPS.iter().filter(|(n, _)| !have.contains(n)) {
         tx.batch_execute(sql).map_err(|e| busy_or(e, *n))?;
         done.push(*n);
     }
@@ -135,6 +137,7 @@ pub fn install_or_upgrade(params: &str) -> Result<Vec<i32>, Error> {
 pub struct Store {
     client: Client,
     stmts: [Statement; 7],
+    has_send_existing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +174,24 @@ pub fn weak_durability(fsync: &str, synchronous_commit: &str, full_page_writes: 
     }
 }
 
+fn check_durability(client: &mut Client) -> Result<(), Error> {
+    let row = client.query_one(
+        "select current_setting('fsync'), current_setting('synchronous_commit'), current_setting('full_page_writes')",
+        &[],
+    )?;
+    match weak_durability(row.get(0), row.get(1), row.get(2)) {
+        Some(why) => Err(Error::Refused(why)),
+        None => Ok(()),
+    }
+}
+
 impl Store {
+    /// Looks again at the settings `connect` looked at. They can change under an open connection (a reload), and a
+    /// store that was sound when it connected may not be now. `Refused` says why.
+    pub fn check_durability(&mut self) -> Result<(), Error> {
+        check_durability(&mut self.client)
+    }
+
     /// Connects, and refuses a database whose settings lose accepted tasks in a crash (see [`weak_durability`]).
     pub fn connect(params: &str) -> Result<Store, Error> {
         Store::connect_checked(params, true)
@@ -185,13 +205,7 @@ impl Store {
     fn connect_checked(params: &str, check: bool) -> Result<Store, Error> {
         let mut client = Client::connect(params, NoTls)?;
         if check {
-            let row = client.query_one(
-                "select current_setting('fsync'), current_setting('synchronous_commit'), current_setting('full_page_writes')",
-                &[],
-            )?;
-            if let Some(why) = weak_durability(row.get(0), row.get(1), row.get(2)) {
-                return Err(Error::Refused(why));
-            }
+            check_durability(&mut client)?;
         }
         let mut prep = |sql: &str| client.prepare(sql);
         let stmts = [
@@ -203,7 +217,7 @@ impl Store {
             prep("select raventree.expire($1)")?,
             prep("select raventree.issue($1, $2)")?,
         ];
-        Ok(Store { client, stmts })
+        Ok(Store { client, stmts, has_send_existing: false })
     }
 
     /// False once the connection has failed; drop the store and connect again.
@@ -234,6 +248,16 @@ impl Store {
     }
 
     pub fn send(&mut self, r: &NewTask) -> Result<SendResult, Error> {
+        // Before step 4 the store hashes the whole request, `existing` included, so a send that asked would be remembered
+        // as a different request from the same send without it, and a repeat after the upgrade would not be recognised.
+        // So it is not sent there.
+        if r.existing.is_some() && !self.has_send_existing {
+            let there: bool = self.client.query_one("select to_regprocedure('raventree._send_plain(jsonb)') is not null", &[])?.get(0);
+            if !there {
+                return Err(Error::Refused("this database lacks the schema step for a send that asks for what exists (step 4); bring it up to date with `raventree-service --db ... --install-or-upgrade`".into()));
+            }
+            self.has_send_existing = true;
+        }
         self.call(Op::Send, r)
     }
     pub fn claim(&mut self, r: &ClaimReq) -> Result<ClaimResult, Error> {

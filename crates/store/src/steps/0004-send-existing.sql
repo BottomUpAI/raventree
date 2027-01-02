@@ -26,13 +26,21 @@ declare
   t record;
   h record;
 begin
+  -- A dead letter has no end to report (its `expires_at` is infinity, which the answer cannot carry): it is not described,
+  -- and the sender is refused as before.
   select not_before, expires_at, leased_until, receipt_hash into t from raventree.task where id = p_id;
+  if found and t.expires_at = 'infinity' then
+    return null;
+  end if;
   if found then
     return jsonb_build_object('result', 'exists', 'yours', coalesce(t.receipt_hash = p_receipt, false),
       'state', case when t.leased_until > now() then 'claimed' when t.not_before > now() then 'scheduled' else 'waiting' end,
       'not_before', raventree._us(t.not_before), 'expires_at', raventree._us(t.expires_at));
   end if;
   select not_before, expires_at, outcome, receipt_hash into h from raventree.history where id = p_id;
+  if found and h.expires_at = 'infinity' then
+    return null;
+  end if;
   if found then
     return jsonb_build_object('result', 'exists', 'yours', coalesce(h.receipt_hash = p_receipt, false), 'state', h.outcome,
       'not_before', raventree._us(h.not_before), 'expires_at', raventree._us(coalesce(h.expires_at, h.not_before)));

@@ -80,7 +80,9 @@ fn config() -> Config {
         std::process::exit(0);
     }
     if std::env::args().skip(1).any(|a| a == "--issue") {
-        let address = std::env::args().skip_while(|a| a != "--address").nth(1).map(|a| {
+        let mut args = std::env::args().skip_while(|a| a != "--address");
+        let given = args.next().map(|_| args.next().unwrap_or_else(|| die("--address needs a UUID")));
+        let address = given.map(|a| {
             serde_json::from_str::<Address>(&format!("\"{a}\""))
                 .unwrap_or_else(|_| die("--address is a UUID, for example 2b0c6e1e-36f2-4c0c-9c63-5a2a1f1b7a10"))
         });
@@ -243,9 +245,22 @@ fn error_body(msg: &str) -> String {
 }
 
 /// Expire what is due, in batches; many copies may do this at once (each takes different rows).
+/// How often a running service looks again at the database's durability settings.
+const DURABILITY_RECHECK: Duration = Duration::from_secs(10);
+
 fn expire_forever(db: &str, arrivals: &Arrivals) {
     let mut store: Option<Store> = None;
+    let mut last_look = std::time::Instant::now();
     loop {
+        // The settings that keep an accepted task through a crash can be changed under open connections (a reload), so
+        // they are looked at again now and then, not only when a connection is made. A service that finds them weak stops.
+        if last_look.elapsed() >= DURABILITY_RECHECK {
+            last_look = std::time::Instant::now();
+            if let Err(StoreError::Refused(why)) = step(&mut store, db, |s| s.check_durability().map(|_| ExpireResult::Expired { count: 0 })) {
+                eprintln!("raventree-service: stopping: {why}");
+                std::process::exit(2);
+            }
+        }
         let pause = match step(&mut store, db, |s| s.expire(100)) {
             Ok(ExpireResult::Expired { count }) if count >= 100 => {
                 ring(arrivals, None);

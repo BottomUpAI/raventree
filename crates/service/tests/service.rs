@@ -211,12 +211,13 @@ fn wait_returns_when_something_arrives_or_falls_due_and_not_before_the_time_is_u
     let sender = Client::new(vec![rig.addr.clone()], Duration::from_secs(5));
     let (to, ex) = (a.address, e.address);
     let th = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(100));
         sender.send(&task(to, ex, 30)).unwrap();
     });
     let t0 = std::time::Instant::now();
     assert!(matches!(slow.wait(&wait(10)).unwrap(), ReadyResult::Ready { ready: 1, .. }));
-    assert!(t0.elapsed() < Duration::from_secs(3), "an arrival woke it after {:?}", t0.elapsed());
+    // a waiter that only asked again would answer at its one-second recheck: this is the service ringing its bell
+    assert!(t0.elapsed() < Duration::from_millis(900), "an arrival woke it after {:?}", t0.elapsed());
     th.join().unwrap();
     // it is there now: no waiting at all
     let t0 = std::time::Instant::now();

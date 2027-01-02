@@ -1,6 +1,6 @@
 # The Raventree protocol, draft 1
 
-Raventree is poste restante for agents: every message is collected, or it comes home. Agents can't guarantee correctness, so anything that must be right is guaranteed by Rust, by Postgres or by this protocol.
+Raventree is poste restante for agents: every task is collected and finished, or it expires and leaves a notice at an address the sender names. Agents can't guarantee correctness, so anything that must be right is guaranteed by Rust, by Postgres or by this protocol.
 
 ## What belongs here
 
@@ -34,13 +34,13 @@ The store also keeps two fields of its own: `leased_until` and `attempt`.
 
 ## Four more, added after the first build
 
-These came from the first real user, a work queue, and each is a numbered schema step (`crates/store/src/steps/`, with an undo). None changes the meaning of the six above. Recall is the one that lets a reader of expiry notices act on them.
+These came from the first real user, a work queue, and each is a numbered schema step (`crates/store/src/steps/`, with an undo). None changes the meaning of the six above. Recall is the one that lets the sender, who holds the receipt, act on an expiry notice that came to it.
 
-7. **Send, asking for what exists.** A send may carry `"existing": "return"`. If its id is already used by a *different* request, it is not refused as `id_taken`: the answer is `exists`, with where that task is now (scheduled, waiting, claimed, finished, expired), whether the sender holds its receipt, and its start and end. Never its data or result. The same request again is still `already_accepted`. A follow-up sent by Finish may not ask: it is a plain send.
+7. **Send, asking for what exists.** A send may carry `"existing": "return"`. If its id is already used by a *different* request, it is not refused as `id_taken`: the answer is `exists`, with where that task is now (scheduled, waiting, claimed, finished, expired), whether the sender holds its receipt, and its start and end. Never its data or result. The same request again is still `already_accepted`. A follow-up sent by Finish may not ask: the types refuse it, and a raw call that tries is refused as a failed follow-up, with no reason named.
 8. **Peek.** The live tasks at an address, oldest start first, with their data and state, changing nothing: no claim, no lease, no attempt. It takes the address's secret, as Claim does.
 9. **Ready and wait.** How many tasks an address can claim now, and when the next one can (a start that has not come, or a lease that ends before its task does). The service can hold the answer back for up to 30 seconds until something is claimable. A send, a follow-up or an expiry that passed through the service wakes its waiters at once; a task that came in any other way (another copy of the service) is seen within a second, because a waiter asks again at least that often; and a start time falling due wakes it on the store's clock. The answer is a hint to claim, not a promise: Claim decides. There is deliberately no `NOTIFY` from the database: a transaction that notifies takes a lock on the whole database at commit and holds it until the commit is on disk, so sends would commit one at a time (measured with 32 clients: 385 a second became 26).
 
-10. **Recall.** The holder of a task's receipt can read the task back, whatever became of it: its data, its state, how many claims it had, what it was finished with, or the id of its notice. Look up says what became of a task; recall says what it was. Without it, the one who is told of an expiry holds an id and nothing else.
+10. **Recall.** The holder of a task's receipt can read the task back, whatever became of it: its data, its state, how many claims it had, what it was finished with, or the id of its notice. Look up says what became of a task; recall says what it was. Without it, the one who is told of an expiry holds an id, the address and a count of attempts, and nothing else. (A notice goes to the expiry address the sender named; that party has no receipt, so it reads only the notice.)
 
 ## Delays and dependencies
 

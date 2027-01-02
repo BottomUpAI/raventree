@@ -16,15 +16,20 @@ Run it: `cargo test -p raventree-store --test promises -- --nocapture` (it print
 | 6. An expiry notice is a task; a dead letter never expires | `expire` and `history_in`; the `lifetime` check | dead letters expiring; a notice sent to the wrong address |
 | 7. A person is told of a dead letter | **nothing. Not yet true** | listed in `NOT_YET` |
 | Addresses: knowing one lets you send, not read | `_auth` | `_auth` always true |
-| Receipts: only the sender can look up or recall | `receipt_hash = sha256(receipt)` | each of the three checks removed |
+| Receipts: only the sender can look up or recall | `receipt_hash = sha256(receipt)` | each receipt comparison in `lookup` and `recall` removed |
 | Claim: never before the start, never after the end | `visible_at`, `expires_at > now()` | each removed |
 | A task lives more than zero and at most an hour | the `lifetime` check | check removed |
-| Sending the same task again is answered the same way | `request_hash` (which ignores the `existing` field) | a repeat refused; a different task taken for a repeat |
+| Sending the same task again is answered the same way, with or without `existing` | `request_hash`; the step-4 wrapper takes `existing` out before hashing; `Store::send` does not send `existing` to a database that lacks step 4 | a repeat refused; a different task taken for a repeat; `existing` left in the hash |
 | A send that asks for what exists is never told what it says | `_existing`; `SendResult::Exists` has no data | the data added |
 | Sends and finishes commit in parallel | no `NOTIFY`, no advisory lock, no trigger on the task tables beyond the rules | a notifying trigger (measured: 32 clients, 385 sends a second became 26) |
-| Peek, ready and recall change nothing | `stable` functions | a write inside a `stable` function; the same with `volatile` |
+| Peek, ready and recall change nothing | `stable` functions | for `peek`: a write inside a `stable` function; the same with `volatile`. `ready` and `recall` are `stable` too and their check calls them, but no break is made of them |
 
 ## What rests on something else
+
+- **Attempt numbers rest on the types.** `finish` in SQL compares the attempt and the lease, but a task that was never claimed has no lease, so a raw call with attempt 0 could finish it (found by review; not changed, because step 1's `finish` is installed and the service cannot send it: `Attempt` is at least 1). The one door is the service.
+- **A send that asks for what exists is told the state and times of any task whose id it knows** (never its data or result), receipt or no. Ids are not secret: a worker sees them and every expiry notice carries one. Lookup and recall are the receipt-gated reads.
+- **Durability is looked at again every ten seconds** by a running service (a reload can change it under open connections); a service that finds it weak stops with exit 2. Between the reload and the look, sends may be acknowledged without the disk.
+- **Recall cannot tell a finish with a JSON `null` result from no result.** Lookup keeps it.
 
 - **Durability** rests on Postgres and the disk. The store refuses to start on a database with `fsync`, `synchronous_commit` or `full_page_writes` off (`Store::connect_allowing_weak_durability` is for benchmarks and says so). It cannot know that a disk lied about a flush.
 - **One clock.** Every time in the store is Postgres's `now()`. A clock that steps back is tested (everything becomes late and nothing early; no task is lost or held twice); a clock that steps forward expires tasks early. Neither is prevented.

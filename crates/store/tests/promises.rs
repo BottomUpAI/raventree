@@ -311,7 +311,7 @@ fn an_address_is_not_readable_without_its_secret(db: &Db) -> Result<(), String> 
 fn only_the_receipt_holder_reads_back(db: &Db) -> Result<(), String> {
     let mut s = db.store();
     let (a, k) = address(&mut s);
-    // one that is live, one that finished, one that expired: a stranger is told nothing of any of them
+    // one that is live, one that finished, one that expired: a stranger, holding no receipt, is told nothing of any of them by lookup or recall (a send that asks for what exists is told the state and times of a task whose id it knows, never its data: see `exists_never_shows_data`)
     let t = task(a, a, Start::In(Delay::new(3600).unwrap()), 60);
     ok(s.send(&t), "send")?;
     let done = task(a, a, Start::Now, 60);
@@ -373,6 +373,12 @@ fn send_repeats(db: &Db) -> Result<(), String> {
     let t = task(a, a, Start::Now, 60);
     expect(matches!(ok(s.send(&t), "send")?, SendResult::Accepted { .. }), || "not accepted".into())?;
     expect(matches!(ok(s.send(&t), "repeat")?, SendResult::AlreadyAccepted { .. }), || "a repeat was not `already_accepted`".into())?;
+    // the same send asking what exists is the same request: `existing` says what to do about a clash, it is not part of the task
+    let mut asking = t.clone();
+    asking.existing = Some(Existing::Return);
+    expect(matches!(ok(s.send(&asking), "repeat, asking")?, SendResult::AlreadyAccepted { .. }), || {
+        "the same send with `existing` was not `already_accepted`".into()
+    })?;
     let mut other = t.clone();
     other.data = Payload::new(json!({"different": true})).unwrap();
     expect(matches!(ok(s.send(&other), "different")?, SendResult::Refused { reason: SendRefusal::IdTaken }), || {
@@ -398,6 +404,7 @@ fn exists_never_shows_data(db: &Db) -> Result<(), String> {
         .0;
     let keys: Vec<&str> = raw.as_object().map(|o| o.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
     let allowed = ["result", "yours", "state", "not_before", "expires_at"];
+    expect(raw["result"] == "exists" && raw["state"].is_string() && raw["yours"] == false, || format!("a stranger asking was not told `exists`: {raw}"))?;
     expect(keys.iter().all(|k| allowed.contains(k)), || format!("the answer to a stranger has {keys:?}"))
 }
 
@@ -550,6 +557,7 @@ const PROMISES: &[Promise] = &[
         check: send_repeats,
         breaks: &[
             Break { name: "repeat-refused", function: "send@first", from: "if v_old.request_hash = v_hash then", to: "if false then", also: None },
+            Break { name: "existing-is-part-of-the-request", function: "send", from: "_send_plain(r - 'existing')", to: "_send_plain(r)", also: None },
             Break { name: "different-task-taken-for-a-repeat", function: "send@first", from: "if v_old.request_hash = v_hash then", to: "if true then", also: None },
         ],
     },

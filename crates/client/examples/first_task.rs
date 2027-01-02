@@ -68,7 +68,7 @@ fn main() {
     let look = LookupReq { id: task.id, receipt: task.receipt.clone() };
     println!("recall: {:?}", c.recall(&look).unwrap_or_else(|e| ok("recall", e)));
 
-    // 7. A task nobody claims expires, and a notice (carrying only the task's id) goes to its expiry address.
+    // 7. A task nobody claims expires, and a notice (carrying the task's id, its address and its attempt count, not its data) goes to its expiry address.
     let lost = NewTask { id: TaskId::random(), address: work.address, start: Start::Now, lifetime: Lifetime::new(1).unwrap(), expiry_address: expiry.address, data: Payload::new(json!({"say": "nobody comes"})).unwrap(), receipt: Receipt::random(), existing: None };
     c.send_until_answered(&lost, Duration::from_secs(30)).unwrap_or_else(|e| ok("send", e));
     let w = WaitReq { address: expiry.address, secret: expiry.secret.clone(), seconds: 20 };

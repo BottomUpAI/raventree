@@ -687,8 +687,9 @@ fn the_undo_of_steps_four_to_six_puts_the_older_functions_back_and_the_steps_go_
     let mut t = task(a, a, Start::Now, 60);
     s.send(&t).unwrap();
     t.data = Payload::new(json!({"n": 2})).unwrap();
-    t.existing = Some(Existing::Return);
     assert_eq!(s.send(&t).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken }, "step 1's send again");
+    t.existing = Some(Existing::Return);
+    assert!(matches!(s.send(&t), Err(raventree_store::Error::Refused(m)) if m.contains("step 4")), "asking needs step 4");
     assert!(s.peek(&PeekReq { address: a, secret: k.clone(), limit: 5 }).is_err(), "there is no peek");
     drop(s);
     assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6, 7]);
