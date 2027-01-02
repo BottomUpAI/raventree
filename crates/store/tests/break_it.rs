@@ -104,11 +104,14 @@ fn steps_present(db: &Db) -> Vec<i32> {
 
 /// Every row of the tables that hold data, as one digest each: what an undo or an upgrade must not change.
 fn digest(c: &mut Client) -> Vec<(String, i64, String)> {
-    ["task", "history", "address"]
+    ["task", "history", "address", "notice_alarm"]
         .iter()
         .map(|t| {
             let row = c
-                .query_one(&format!("select count(*), coalesce(md5(string_agg(x::text, '|' order by x.id)), '') from raventree.{t} x"), &[])
+                .query_one(
+                    &format!("select count(*), coalesce(md5(string_agg(x::text, '|' order by x::text)), '') from raventree.{t} x"),
+                    &[],
+                )
                 .unwrap();
             (t.to_string(), row.get::<_, i64>(0), row.get::<_, String>(1))
         })
