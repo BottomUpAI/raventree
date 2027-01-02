@@ -290,13 +290,154 @@ fn a_notice_has_no_end_and_is_never_made_into_a_dead_letter() {
     let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(ends, vec!["infinity"]);
     // a day and more without a reader: time passes for it, and nothing happens
+    // (nothing makes the notice end; the one thing time does is tell a person, once: one dead letter beside it, in the next test)
     c.batch_execute("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '3 days' where kind = 'notice';").unwrap();
-    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
-    let kinds: Vec<String> = c.query("select kind::text from raventree.task", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(kinds, vec!["notice"]);
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
+    let mut kinds: Vec<String> = c.query("select kind::text from raventree.task", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    kinds.sort();
+    assert_eq!(kinds, vec!["dead", "notice"]);
     let n = claimed(claim(&mut s, e, &ek, 3600));
     assert_eq!(n.expires_at, Expires::Never);
     assert_eq!(finish(&mut s, e, &ek, &n, vec![]), FinishResult::Finished);
+}
+
+/// Make a task that expires at once and is followed by its notice; returns the task's id, the notice's id and the address and secret the notice waits at.
+fn expired_once(db: &Db, s: &mut Store) -> (TaskId, uuid::Uuid, Address, Secret) {
+    let (a, _) = address(s);
+    let (e, ek) = address(s);
+    let t = task(a, e, Start::Now, 1);
+    s.send(&t).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let ExpireResult::Expired { count } = s.expire(100).unwrap();
+    assert!(count >= 1);
+    let notice: uuid::Uuid = db.sql().query_one("select id from raventree.task where kind = 'notice' and data ->> 'expired' = $1", &[&t.id.uuid().to_string()]).unwrap().get(0);
+    (t.id, notice, e, ek)
+}
+
+/// The notice has been waiting for `hours` (its start is moved back: a test may switch triggers off; the store never does).
+fn age_notice(db: &Db, notice: uuid::Uuid, minutes: i64) {
+    db.sql()
+        .batch_execute(&format!(
+            "set session_replication_role = replica; update raventree.task set not_before = not_before - interval '{minutes} minutes' where id = '{notice}'; set session_replication_role = origin;"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_notice_unread_for_an_hour_makes_one_dead_letter_that_names_it_and_the_notice_stays() {
+    let db = Db::new();
+    let mut s = db.store();
+    let dead_key = Secret::random();
+    s.issue(Address::DEAD_LETTER, &dead_key).unwrap();
+    let (task_id, notice, e, ek) = expired_once(&db, &mut s);
+    let mut c = db.sql();
+    // 59 minutes: nothing yet
+    age_notice(&db, notice, 59);
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    assert_eq!(count(&mut c, "task where kind = 'dead'"), 0);
+    // past the hour: one dead letter, at the dead-letter address, that never ends
+    age_notice(&db, notice, 2);
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
+    // and not a second one, however often expiry runs
+    for _ in 0..3 {
+        assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    }
+    assert_eq!(count(&mut c, "task where kind = 'dead'"), 1);
+    assert_eq!(count(&mut c, "notice_alarm"), 1);
+    let d = claimed(claim(&mut s, Address::DEAD_LETTER, &dead_key, 30));
+    assert_eq!(d.expires_at, Expires::Never);
+    let data = d.data.json();
+    // the shape the chat reads (`expired` is the notice, `address` where it waited, `attempts`), and the three fields that say what the notice was about
+    assert_eq!(data["expired"], json!(notice.to_string()));
+    assert_eq!(data["address"], json!(e.uuid().to_string()));
+    assert_eq!(data["attempts"], json!(0));
+    assert_eq!(data["task"], json!(task_id.uuid().to_string()));
+    assert_eq!(data["task_attempts"], json!(0));
+    assert!(data["task_address"].is_string());
+    assert!(serde_json::from_value::<Notice>(data.clone()).is_ok(), "the letter is still readable as a notice's letter: {data}");
+    // the notice itself stays: claimable by its reader, without an end, and finished by it
+    let n = claimed(claim(&mut s, e, &ek, 3600));
+    assert_eq!(n.id.uuid(), notice);
+    assert_eq!(n.expires_at, Expires::Never);
+    assert_eq!(finish(&mut s, e, &ek, &n, vec![]), FinishResult::Finished);
+    // finished: still one letter, none more
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    assert_eq!(count(&mut c, "task where kind = 'dead'"), 1);
+}
+
+#[test]
+fn a_notice_read_in_time_makes_no_dead_letter() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (_, notice, e, ek) = expired_once(&db, &mut s);
+    let n = claimed(claim(&mut s, e, &ek, 3600));
+    assert_eq!(finish(&mut s, e, &ek, &n, vec![]), FinishResult::Finished);
+    age_notice(&db, notice, 1000); // (its row is in history: nothing to age; this is the no-row case)
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    assert_eq!(count(&mut db.sql(), "task where kind = 'dead'"), 0);
+}
+
+#[test]
+fn two_services_expiring_at_once_make_one_dead_letter_each_notice() {
+    let db = Db::new();
+    let mut s = db.store();
+    let mut ids = vec![];
+    for _ in 0..5 {
+        ids.push(expired_once(&db, &mut s).1);
+    }
+    for n in &ids {
+        age_notice(&db, *n, 120);
+    }
+    let params = db.params.clone();
+    let hs: Vec<_> = (0..4)
+        .map(|_| {
+            let params = params.clone();
+            std::thread::spawn(move || {
+                let mut s = Store::connect(&params).unwrap();
+                let mut made = 0;
+                for _ in 0..5 {
+                    let ExpireResult::Expired { count } = s.expire(2).unwrap();
+                    made += count;
+                }
+                made
+            })
+        })
+        .collect();
+    let made: u32 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(made, 5, "each of five notices is made into one letter, by whichever service got to it");
+    let mut c = db.sql();
+    assert_eq!(count(&mut c, "task where kind = 'dead'"), 5);
+    assert_eq!(count(&mut c, "notice_alarm"), 5);
+}
+
+#[test]
+fn the_undo_of_step_eight_with_live_notices_keeps_them_and_step_eight_again_does_not_tell_twice() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (_, waiting, _, _) = expired_once(&db, &mut s);
+    let (_, alarmed, _, _) = expired_once(&db, &mut s);
+    age_notice(&db, alarmed, 120);
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
+    age_notice(&db, waiting, 120);
+    let mut c = db.sql();
+    let before = count(&mut c, "task");
+    c.batch_execute(include_str!("../src/steps/0008-undo.sql")).unwrap();
+    c.batch_execute(include_str!("../src/steps/0008-undo.sql")).unwrap(); // twice
+    let steps: Vec<i32> = c.query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(steps, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(count(&mut c, "task"), before, "the undo changed no row");
+    // the old expire: the waiting notice is left alone, no letter is made of it
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    assert_eq!(count(&mut c, "task where kind = 'notice'"), 2);
+    // a notice made now has an hour again (the old behavior)
+    let (_, fresh, _, _) = expired_once(&db, &mut s);
+    let end: String = c.query_one("select expires_at::text from raventree.task where id = $1", &[&fresh]).unwrap().get(0);
+    assert_ne!(end, "infinity");
+    // step 8 again: the alarmed notice is not told a second time; the one that waited is
+    assert_eq!(upgrade(&db.params).unwrap(), vec![8]);
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
+    assert_eq!(count(&mut c, "task where kind = 'dead'"), 2);
+    assert_eq!(count(&mut c, "notice_alarm"), 2);
 }
 
 #[test]
@@ -323,7 +464,10 @@ fn a_notice_made_before_step_eight_loses_its_end_at_the_step_and_does_not_lapse(
     let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(ends, vec!["infinity"]);
     c.batch_execute("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '3 hours' where kind = 'notice';").unwrap();
+    // (the hour it had already waited is three hours now: a person is told, once, and the notice stays)
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    assert_eq!(count(&mut c, "task where kind = 'dead'"), 1);
     let n = claimed(claim(&mut s, e, &ek, 30));
     assert_eq!(n.expires_at, Expires::Never);
 }

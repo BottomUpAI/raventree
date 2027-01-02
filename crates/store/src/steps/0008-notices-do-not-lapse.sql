@@ -1,4 +1,4 @@
--- Step 8: an expiry notice has no end.
+-- Step 8: an expiry notice has no end, and one that waits unread for an hour tells a person, once.
 --
 -- Until now a notice lived an hour like any task, and a notice nobody read in that hour expired too and became a dead letter. A dead letter names the
 -- notice and not the task it was about, and the notice has no receipt, so nobody could read back what had expired: the work was lost, in the sense that
@@ -6,17 +6,24 @@
 -- until somebody finishes it, however long that takes. A keeper that sleeps for a day makes things late, never lost.
 --
 -- What changes:
---   * `expire` makes a notice whose `expires_at` is infinity (a dead letter's own: nothing makes it end). Nothing is ever made into a dead letter again.
+--   * `expire` makes a notice whose `expires_at` is infinity (a dead letter's own: nothing makes it end). A notice is never made into a dead letter
+--     by ending.
+--   * But the hour is not forgotten: the dead letter was also what told a person that a reader had stopped (PROTOCOL promise 7). So `expire` also looks at
+--     the live notices: one that has waited an hour since it was made (`not_before`), unread or not finished, gets ONE dead letter, in the shape the old
+--     one had (`expired` is the notice, `address` is where it waits, `attempts` is how often it was handed out), plus three more fields that name what
+--     the notice was about: `task`, `task_address`, `task_attempts`. The notice stays where it is. `raventree.notice_alarm` is the note that the dead
+--     letter was made (a notice is in it at most once), so that expiry, run twice or by two services, makes one.
 --   * The `lifetime` rule lets a notice have no end, and still lets one have a finite end (an hour at most), so that notices made before this step are legal.
 --   * Notices that are live now and still have an end lose it (below), so they do not lapse into dead letters either.
--- Dead letters that already exist stay where they are; nothing here makes them readable.
+-- Dead letters that already exist stay where they are; nothing here makes them readable. A notice that is finished afterwards leaves its dead letter
+-- (and its row in `notice_alarm`) where they are: the person was told, and is told once.
 --
 -- A lease is cut at the task's end: with no end it is as long as asked, as for a dead letter (step 2). `peek` and `ready` already count a task whose end
 -- is infinity (`expires_at > now()`). The index on ends leaves infinity out, so notices cost it nothing.
 --
 -- Safe to run on a live database in one transaction (`psql -1 -v ON_ERROR_STOP=1 -f`, or `raventree_store::upgrade`), and safe to run twice. It takes a lock on
 -- `task` for the length of two statements; the upgrade gives up after three seconds if it cannot get it, and changes nothing.
--- `0008-undo.sql` puts the old `expire` back: new notices have an end again. Notices already made keep having none.
+-- `0008-undo.sql` puts the old `expire` back: new notices have an end again. Notices already made keep having none, and are no longer looked at.
 
 alter table raventree.task drop constraint if exists lifetime;
 -- constraints:begin
@@ -40,10 +47,21 @@ do $$ begin
   end if;
 end $$;
 
+-- One row for each notice that was made into a dead letter: the notice, and the letter. Kept (not removed when the notice ends) so that a letter is never
+-- made twice for one notice.
+create table if not exists raventree.notice_alarm (
+  notice  uuid primary key,
+  dead    uuid not null unique,
+  made_at timestamptz not null default now()
+);
+-- the live notices by age (few rows: only notices are in it)
+create index if not exists task_notice_age on raventree.task (not_before) where kind = 'notice';
+
 create or replace function raventree.expire(p_limit int) returns jsonb language plpgsql as $$
 declare
   t        record;
   v_notice uuid;
+  v_dead   uuid;
   v_n      int := 0;
 begin
   for t in
@@ -67,6 +85,30 @@ begin
             now(), 'infinity',
             '00000000-0000-0000-0000-00000000dead',
             jsonb_build_object('expired', t.id, 'address', t.address, 'attempts', t.attempt));
+--/m
+    v_n := v_n + 1;
+  end loop;
+
+  -- A notice that has waited an hour tells a person, once. The notice is not touched: it stays for its reader.
+  for t in
+--m:alarm-due-8
+    select n.* from raventree.task n
+     where n.kind = 'notice' and n.not_before <= now() - interval '1 hour'
+       and not exists (select 1 from raventree.notice_alarm a where a.notice = n.id)
+     order by n.not_before limit p_limit
+--/m
+    for update of n skip locked
+  loop
+    v_dead := gen_random_uuid();
+--m:alarm-once-8
+    insert into raventree.notice_alarm (notice, dead) values (t.id, v_dead) on conflict do nothing;
+    if not found then continue; end if;
+--/m
+--m:alarm-letter-8
+    insert into raventree.task (id, address, kind, not_before, expires_at, expiry_address, data)
+    values (v_dead, t.expiry_address, 'dead', now(), 'infinity', '00000000-0000-0000-0000-00000000dead',
+            jsonb_build_object('expired', t.id, 'address', t.address, 'attempts', t.attempt,
+                               'task', t.data -> 'expired', 'task_address', t.data -> 'address', 'task_attempts', t.data -> 'attempts'));
 --/m
     v_n := v_n + 1;
   end loop;

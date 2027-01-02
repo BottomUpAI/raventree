@@ -273,15 +273,57 @@ fn notices_never_lapse(db: &Db) -> Result<(), String> {
         notice.uuid()
     ))
     .unwrap();
-    expect(ok(s.expire(10), "expire after the days")? == ExpireResult::Expired { count: 0 }, || "a notice expired".into())?;
-    let dead: i64 = ok(c.query_one("select count(*) from raventree.task where kind = 'dead'", &[]), "count")?.get(0);
-    expect(dead == 0, || "a notice became a dead letter".into())?;
+    // the notice does not end; it tells a person (one dead letter, made by the next promise's rule), and is still a live notice
+    ok(s.expire(10), "expire after the days")?;
+    let live: i64 = ok(c.query_one("select count(*) from raventree.task where kind = 'notice' and id = $1", &[&notice.uuid()]), "count")?.get(0);
+    expect(live == 1, || "the notice is gone".into())?;
     let w = match claim(&mut s, b, &kb, 30) {
         ClaimResult::Claimed { task } => task,
         r => return Err(format!("the notice was not claimable by the expiry address: {r:?}")),
     };
     expect(w.id == notice, || "a different task was claimed".into())?;
     expect(w.expires_at == Expires::Never, || "the claimed notice has an end".into())
+}
+
+/// protocol:6 (the alarm) A notice nobody finished in an hour tells a person: one dead letter, once, and the notice stays.
+fn unread_notice_tells_once(db: &Db) -> Result<(), String> {
+    let mut s = db.store();
+    let (a, _) = address(&mut s);
+    let (b, kb) = address(&mut s);
+    let t = task(a, b, Start::Now, 1);
+    ok(s.send(&t), "send")?;
+    nap(1300);
+    ok(s.expire(10), "expire")?;
+    let notice = match ok(s.lookup(&LookupReq { id: t.id, receipt: t.receipt.clone() }), "lookup")? {
+        LookupResult::Expired { notice } => notice,
+        r => return Err(format!("{r:?}")),
+    };
+    let mut c = db.sql();
+    let mut age = |minutes: i32| {
+        c.batch_execute(&format!(
+            "set session_replication_role = replica; update raventree.task set not_before = not_before - interval '{minutes} minutes' where id = '{}'; set session_replication_role = origin;",
+            notice.uuid()
+        ))
+        .unwrap()
+    };
+    let dead = |c: &mut Client| -> i64 { c.query_one("select count(*) from raventree.task where kind = 'dead'", &[]).unwrap().get(0) };
+    age(59);
+    ok(s.expire(10), "expire at 59 minutes")?;
+    let mut c = db.sql();
+    expect(dead(&mut c) == 0, || "a dead letter before the hour".into())?;
+    c.batch_execute(&format!("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '2 minutes' where id = '{}'; set session_replication_role = origin;", notice.uuid())).unwrap();
+    ok(s.expire(10), "expire at 61 minutes")?;
+    ok(s.expire(10), "expire again")?;
+    ok(s.expire(10), "expire a third time")?;
+    let n = dead(&mut c);
+    expect(n == 1, || format!("{n} dead letters for one notice"))?;
+    let named: i64 = ok(c.query_one("select count(*) from raventree.task where kind = 'dead' and data ->> 'expired' = $1 and data ->> 'task' = $2", &[&notice.uuid().to_string(), &t.id.uuid().to_string()]), "count")?.get(0);
+    expect(named == 1, || "the dead letter does not name the notice and the task".into())?;
+    let w = match claim(&mut s, b, &kb, 30) {
+        ClaimResult::Claimed { task } => task,
+        r => return Err(format!("the notice is not there for its reader after the alarm: {r:?}")),
+    };
+    expect(w.id == notice, || "a different task was claimed".into())
 }
 
 /// A secret is needed to claim, renew, finish, peek and ready: knowing an address lets you send to it, not read from it.
@@ -514,6 +556,17 @@ const PROMISES: &[Promise] = &[
         breaks: &[
             Break { name: "notices-have-an-end", function: "expire", from: "            now(), 'infinity',\n", to: "            now(), case t.kind when 'task' then now() + interval '1 hour' else 'infinity' end,\n", also: None },
             Break { name: "notice-goes-to-the-wrong-address", function: "expire", from: "values (v_notice, t.expiry_address,", to: "values (v_notice, t.address,", also: None },
+        ],
+    },
+    Promise {
+        id: "protocol:6b",
+        says: "A notice that has waited an hour unfinished makes one dead letter, once, that names it and the task it was about; the notice stays.",
+        made_true_by: "`expire` (step 8) looks at the live notices older than an hour; `notice_alarm` (a primary key on the notice) lets a notice be made into a letter once.",
+        check: unread_notice_tells_once,
+        breaks: &[
+            Break { name: "alarm-never", function: "expire", from: "n.not_before <= now() - interval '1 hour'", to: "false", also: None },
+            Break { name: "alarm-too-early", function: "expire", from: "n.not_before <= now() - interval '1 hour'", to: "n.not_before <= now() - interval '1 minute'", also: None },
+            Break { name: "alarm-twice", function: "expire", from: "and not exists (select 1 from raventree.notice_alarm a where a.notice = n.id)", to: "", also: Some(("if not found then continue; end if;", "")) },
         ],
     },
     Promise {
