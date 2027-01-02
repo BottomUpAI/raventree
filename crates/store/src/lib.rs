@@ -143,9 +143,51 @@ enum Op {
     Issue,
 }
 
+/// Why a database's settings cannot keep the promise that an accepted task survives a crash, or `None` if they can.
+/// `fsync` and `full_page_writes` are the server's; `synchronous_commit` may also be set for a database or a role.
+pub fn weak_durability(fsync: &str, synchronous_commit: &str, full_page_writes: &str) -> Option<String> {
+    let mut why = vec![];
+    if fsync != "on" {
+        why.push(format!("fsync is {fsync}"));
+    }
+    if synchronous_commit == "off" {
+        why.push("synchronous_commit is off".to_string());
+    }
+    if full_page_writes != "on" {
+        why.push(format!("full_page_writes is {full_page_writes}"));
+    }
+    if why.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "this database cannot keep Raventree's first promise (an accepted task survives a crash): {}; set them on, or use `connect_allowing_weak_durability` for a benchmark",
+            why.join(", ")
+        ))
+    }
+}
+
 impl Store {
+    /// Connects, and refuses a database whose settings lose accepted tasks in a crash (see [`weak_durability`]).
     pub fn connect(params: &str) -> Result<Store, Error> {
+        Store::connect_checked(params, true)
+    }
+
+    /// For a benchmark that wants to measure without waiting for the disk. Nothing else should call it.
+    pub fn connect_allowing_weak_durability(params: &str) -> Result<Store, Error> {
+        Store::connect_checked(params, false)
+    }
+
+    fn connect_checked(params: &str, check: bool) -> Result<Store, Error> {
         let mut client = Client::connect(params, NoTls)?;
+        if check {
+            let row = client.query_one(
+                "select current_setting('fsync'), current_setting('synchronous_commit'), current_setting('full_page_writes')",
+                &[],
+            )?;
+            if let Some(why) = weak_durability(row.get(0), row.get(1), row.get(2)) {
+                return Err(Error::Refused(why));
+            }
+        }
         let mut prep = |sql: &str| client.prepare(sql);
         let stmts = [
             prep("select raventree.send($1)")?,

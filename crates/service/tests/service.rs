@@ -324,3 +324,18 @@ fn a_new_service_on_an_older_database_says_what_is_missing_and_still_does_the_ol
     };
     assert_eq!(c.finish(&fin).unwrap(), FinishResult::Finished);
 }
+
+/// The service refuses to start on a database that would lose accepted tasks in a crash, and says why.
+#[test]
+fn the_service_will_not_start_on_a_database_that_does_not_wait_for_the_disk() {
+    let rig = Rig::start();
+    let mut admin = Pg::connect(&format!("{} dbname=postgres", rig.admin), NoTls).unwrap();
+    admin.batch_execute(&format!("alter database {} set synchronous_commit = off", rig.db)).unwrap();
+    let params = format!("{} dbname={}", rig.admin, rig.db);
+    let out = Command::new(env!("CARGO_BIN_EXE_raventree-service"))
+        .args(["--listen", "127.0.0.1:0", "--db", &params])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("synchronous_commit is off"), "{}", String::from_utf8_lossy(&out.stderr));
+}

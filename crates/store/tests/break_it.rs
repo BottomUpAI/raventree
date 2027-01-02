@@ -572,3 +572,27 @@ fn a_send_repeated_after_a_lost_answer_is_the_same_with_or_without_asking_for_wh
         }
     }
 }
+
+// ---- the first promise rests on the database's settings ---------------------------------------------------
+
+/// Fault looked for: "an accepted task survives a crash" holding only while nobody turns `synchronous_commit` off (a
+/// setting for a database, a role or a session), or `fsync` or `full_page_writes` off (the server's). It used to rest on
+/// Postgres's defaults and nobody looked; now a connection refuses a database that loses accepted tasks in a crash.
+#[test]
+fn a_database_that_does_not_wait_for_the_disk_is_refused_and_only_by_name_can_a_benchmark_use_it() {
+    let db = Db::new();
+    assert!(Store::connect(&db.params).is_ok());
+    let mut admin = Client::connect(&format!("{} dbname=postgres", db.admin), NoTls).unwrap();
+    admin.batch_execute(&format!("alter database {} set synchronous_commit = off", db.name)).unwrap();
+    match Store::connect(&db.params) {
+        Err(raventree_store::Error::Refused(m)) => assert!(m.contains("synchronous_commit is off"), "{m}"),
+        other => panic!("a database with synchronous_commit off was accepted: {:?}", other.map(|_| ())),
+    }
+    assert!(Store::connect_allowing_weak_durability(&db.params).is_ok());
+    admin.batch_execute(&format!("alter database {} set synchronous_commit = local", db.name)).unwrap();
+    assert!(Store::connect(&db.params).is_ok(), "local still waits for the disk");
+    // the server's own two settings cannot be changed for one database; the rule is checked as a function
+    assert!(raventree_store::weak_durability("on", "on", "on").is_none());
+    assert!(raventree_store::weak_durability("off", "on", "on").unwrap().contains("fsync is off"));
+    assert!(raventree_store::weak_durability("on", "on", "off").unwrap().contains("full_page_writes is off"));
+}

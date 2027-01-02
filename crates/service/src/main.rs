@@ -119,6 +119,11 @@ struct Work {
 fn main() {
     let cfg = Arc::new(config());
     let listener = TcpListener::bind(&cfg.listen).unwrap_or_else(|e| die(&format!("cannot listen on {}: {e}", cfg.listen)));
+    // A database that loses accepted tasks in a crash is refused before the first request, not discovered after one.
+    // (A database that is simply down is not a reason to refuse to start: each call connects again.)
+    if let Err(StoreError::Refused(why)) = Store::connect(&cfg.db) {
+        die(&why);
+    }
     eprintln!("raventree-service: listening on {}", cfg.listen);
     let (tx, rx) = sync_channel::<Work>(cfg.threads * 4);
     let rx = Arc::new(Mutex::new(rx));
