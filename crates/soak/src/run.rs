@@ -124,6 +124,7 @@ fn sender(ctx: &Arc<Ctx>, indices: Vec<u64>, total: u64, t0: Instant, duration: 
             expiry_address: ctx.collector,
             data: Payload::empty(),
             receipt: Receipt::random(),
+            existing: None,
         };
         send_one(ctx, &t);
     }
@@ -190,6 +191,9 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
         }
         Ok(SendResult::Refused { reason: SendRefusal::AlreadyExpired }) => ctx.with(|l| l.count("send_refused_already_expired")),
         Ok(SendResult::Refused { reason }) => ctx.with(|l| l.violation(format!("{}: a send was refused: {reason:?}", t.id))),
+        Ok(SendResult::Exists { .. }) => {
+            ctx.with(|l| l.violation(format!("{}: a send that did not ask for `existing` was told it exists", t.id)))
+        }
         Err(e) => ctx.with(|l| l.violation(format!("{}: a send never got a definite answer: {e}", t.id))),
     }
 }
@@ -376,6 +380,7 @@ fn follow_up(c: &Ctx, t: &WorkerTask) -> Option<NewTask> {
         expiry_address: c.collector,
         data: Payload::new(json!({"depth": 1})).unwrap(),
         receipt,
+        existing: None,
     })
 }
 

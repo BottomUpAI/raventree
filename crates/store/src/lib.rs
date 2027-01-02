@@ -2,6 +2,7 @@
 //! one call is one transaction; this crate sends the request, reads the answer into the enum from
 //! `raventree-types`, and says whether the failure was the caller's or the database's.
 
+use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::Json;
 use postgres::{Client, NoTls, Statement};
 use raventree_types::*;
@@ -14,8 +15,13 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 
 /// The steps after the first, in order, each with its number. A step records itself in `raventree.schema_step`
 /// and can be run twice. To change an installed database, add a step here; do not edit an earlier one.
-pub const STEPS: &[(i32, &str)] =
-    &[(2, include_str!("steps/0002-lease-within-life.sql")), (3, include_str!("steps/0003-renew-within-life.sql"))];
+pub const STEPS: &[(i32, &str)] = &[
+    (2, include_str!("steps/0002-lease-within-life.sql")),
+    (3, include_str!("steps/0003-renew-within-life.sql")),
+    (4, include_str!("steps/0004-send-existing.sql")),
+    (5, include_str!("steps/0005-peek.sql")),
+    (6, include_str!("steps/0006-ready.sql")),
+];
 
 /// Step 1 and every step after it, as one text: what a new database is given. Tests that break the store
 /// on purpose edit this text.
@@ -90,6 +96,19 @@ pub fn upgrade(params: &str) -> Result<Vec<i32>, Error> {
     Ok(done)
 }
 
+/// An empty database gets the whole schema; an installed one gets the steps it lacks. Returns the steps applied
+/// (`[1, 2, ...]` for a new database). Safe to run twice.
+pub fn install_or_upgrade(params: &str) -> Result<Vec<i32>, Error> {
+    let mut c = Client::connect(params, NoTls)?;
+    let present: bool = c.query_one("select to_regnamespace('raventree') is not null", &[])?.get(0);
+    drop(c);
+    if present {
+        return upgrade(params);
+    }
+    install(params, &full_schema())?;
+    Ok(std::iter::once(1).chain(STEPS.iter().map(|(n, _)| *n)).collect())
+}
+
 /// One connection with the six operations prepared. Not shared between threads: give each its own.
 pub struct Store {
     client: Client,
@@ -134,6 +153,14 @@ impl Store {
         Ok(answer)
     }
 
+    /// For the operations added by later steps: not prepared when the connection is made, so that a service newer
+    /// than its database can still send, claim and finish, and only these two fail until the step is installed.
+    fn call_unprepared<A: DeserializeOwned>(&mut self, sql: &str, req: &(impl Serialize + Sync + fmt::Debug)) -> Result<A, Error> {
+        let row = self.client.query_one(sql, &[&Json(req)])?;
+        let Json(answer) = row.try_get::<_, Json<A>>(0)?;
+        Ok(answer)
+    }
+
     pub fn send(&mut self, r: &NewTask) -> Result<SendResult, Error> {
         self.call(Op::Send, r)
     }
@@ -149,6 +176,14 @@ impl Store {
     pub fn lookup(&mut self, r: &LookupReq) -> Result<LookupResult, Error> {
         self.call(Op::Lookup, r)
     }
+    /// The live tasks at an address, without claiming any. Needs step 5.
+    pub fn peek(&mut self, r: &PeekReq) -> Result<PeekResult, Error> {
+        self.call_unprepared("select raventree.peek($1)", r)
+    }
+    /// What can be claimed at an address now, and when the next one can. Needs step 6.
+    pub fn ready(&mut self, r: &ReadyReq) -> Result<ReadyResult, Error> {
+        self.call_unprepared("select raventree.ready($1)", r)
+    }
     /// Expire up to `limit` due tasks. Safe to run from many services at once.
     pub fn expire(&mut self, limit: i32) -> Result<ExpireResult, Error> {
         let row = self.client.query_one(&self.stmts[Op::Expire as usize], &[&limit])?;
@@ -158,5 +193,29 @@ impl Store {
     pub fn issue(&mut self, address: Address, secret: &Secret) -> Result<(), Error> {
         self.client.execute(&self.stmts[Op::Issue as usize], &[&address.uuid(), &secret.to_hex()])?;
         Ok(())
+    }
+}
+
+/// A connection that only listens for arrivals (step 6). A nudge, not a message: a missed one costs time only.
+pub struct Listener(Client);
+
+impl Listener {
+    pub fn connect(params: &str) -> Result<Listener, Error> {
+        let mut c = Client::connect(params, NoTls)?;
+        c.batch_execute("listen raventree_arrival")?;
+        Ok(Listener(c))
+    }
+    /// The addresses of tasks that arrived, or none if `wait` passed first.
+    pub fn arrivals(&mut self, wait: std::time::Duration) -> Result<Vec<String>, Error> {
+        let mut out = vec![];
+        let mut ns = self.0.notifications();
+        let first = ns.timeout_iter(wait).next()?.map(|n| n.payload().to_string());
+        if let Some(first) = first {
+            out.push(first);
+            while let Some(n) = ns.iter().next()? {
+                out.push(n.payload().to_string());
+            }
+        }
+        Ok(out)
     }
 }

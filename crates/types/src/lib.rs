@@ -30,6 +30,8 @@ pub enum Invalid {
     TooManyFollowUps {
         count: usize,
     },
+    /// A follow-up asked for `existing`; follow-ups are sent as plain sends.
+    FollowUpExisting,
     Hex,
 }
 
@@ -48,6 +50,7 @@ impl fmt::Display for Invalid {
                 write!(f, "{count} follow-ups; the limit is {MAX_FOLLOW_UPS}")
             }
             Invalid::Hex => write!(f, "a secret is exactly 64 hex digits"),
+            Invalid::FollowUpExisting => write!(f, "a follow-up is sent as a plain send: it may not ask for `existing`"),
         }
     }
 }
@@ -292,6 +295,9 @@ pub struct FollowUps(Vec<NewTask>);
 
 impl FollowUps {
     pub fn new(v: Vec<NewTask>) -> Result<Self, Invalid> {
+        if v.iter().any(|t| t.existing.is_some()) {
+            return Err(Invalid::FollowUpExisting);
+        }
         if v.len() > MAX_FOLLOW_UPS {
             return Err(Invalid::TooManyFollowUps { count: v.len() });
         }
@@ -319,6 +325,29 @@ pub struct NewTask {
     pub expiry_address: Address,
     pub data: Payload,
     pub receipt: Receipt,
+    /// What to do if the id is already in use by a different request: leave out (refuse, `IdTaken`) or ask
+    /// for the task that exists (`SendResult::Exists`). Left out of the wire form when absent, so a task sent
+    /// without it is the same bytes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing: Option<Existing>,
+}
+
+/// See [`NewTask::existing`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Existing {
+    Return,
+}
+
+/// Where a task is, as far as a stranger who knows its id may be told: no data, no result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Scheduled,
+    Waiting,
+    Claimed,
+    Finished,
+    Expired,
 }
 
 /// What a worker sees of a claimed task: everything but `expiry_address`.
@@ -369,6 +398,30 @@ pub struct FinishReq {
     pub follow_ups: FollowUps,
 }
 
+/// Look at the live tasks of an address without claiming any. Needs the address's secret.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeekReq {
+    pub address: Address,
+    pub secret: Secret,
+    /// At most this many, oldest start first; the store caps it at 200.
+    pub limit: u32,
+}
+
+/// Ask when an address will have something to claim. Needs the address's secret.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReadyReq {
+    pub address: Address,
+    pub secret: Secret,
+}
+
+/// As `ReadyReq`, and the service holds the answer back until something is claimable or `seconds` (1 to 30) pass.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WaitReq {
+    pub address: Address,
+    pub secret: Secret,
+    pub seconds: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LookupReq {
     pub id: TaskId,
@@ -406,6 +459,14 @@ pub enum SendResult {
     },
     /// The same task was accepted before; nothing changed.
     AlreadyAccepted {
+        not_before: Timestamp,
+        expires_at: Timestamp,
+    },
+    /// The id is in use by a different request, and this send asked to be told where that task is (`existing`).
+    /// `yours`: the sender holds its receipt, so `lookup` will tell it more. Nothing was changed.
+    Exists {
+        state: TaskState,
+        yours: bool,
         not_before: Timestamp,
         expires_at: Timestamp,
     },
@@ -451,6 +512,44 @@ pub enum FinishResult {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ExpireResult {
     Expired { count: u32 },
+}
+
+/// A live task as `peek` shows it: what a worker would be shown, without a claim having been made.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeekTask {
+    pub id: TaskId,
+    pub address: Address,
+    pub kind: String,
+    pub state: TaskState,
+    pub not_before: Timestamp,
+    pub expires_at: Expires,
+    pub data: Payload,
+    /// How many claims it has had.
+    pub attempt: u32,
+    pub leased_until: Option<Timestamp>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PeekResult {
+    /// `total` is how many live tasks the address has; `tasks` may be fewer (the limit).
+    Tasks {
+        tasks: Vec<PeekTask>,
+        total: u64,
+    },
+    BadSecret,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ReadyResult {
+    /// `ready` tasks can be claimed now; the next becomes claimable at `next_at`, `next_in` microseconds from the store's now (none: nothing is coming).
+    Ready {
+        ready: u64,
+        next_at: Option<Timestamp>,
+        next_in: Option<u64>,
+    },
+    BadSecret,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -538,6 +637,7 @@ mod tests {
             expiry_address: Address::random(),
             data: Payload::empty(),
             receipt: Receipt::random(),
+            existing: None,
         }
     }
 

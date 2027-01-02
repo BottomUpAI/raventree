@@ -3,7 +3,7 @@
 //! Each test makes its own database and drops it.
 
 use postgres::{Client, NoTls};
-use raventree_store::{full_schema, install, upgrade, Store, SCHEMA};
+use raventree_store::{full_schema, install, upgrade, Listener, Store, SCHEMA};
 use raventree_types::*;
 use serde_json::json;
 use std::time::Duration;
@@ -55,6 +55,7 @@ fn task(to: Address, expiry: Address, start: Start, lifetime: u32) -> NewTask {
         expiry_address: expiry,
         data: Payload::new(json!({"n": 1})).unwrap(),
         receipt: Receipt::random(),
+        existing: None,
     }
 }
 
@@ -447,7 +448,7 @@ fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
     let old = claimed(claim(&mut s, a, &k, 3600));
     assert!(old.leased_until.micros() > raventree_now_micros(&db) + 3_000_000_000, "the first version hands out the hour");
     drop(s);
-    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3, 4, 5, 6]);
     assert_eq!(upgrade(&db.params).unwrap(), Vec::<i32>::new(), "a second run has nothing to do");
     let mut s = db.store();
     let t = task(a, a, Start::Now, 10);
@@ -456,7 +457,7 @@ fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
     let w = claimed(claim(&mut s, a, &k, 3600));
     assert!(w.leased_until.micros() < raventree_now_micros(&db) + 11_000_000);
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(steps, vec![1, 2, 3]);
+    assert_eq!(steps, vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -470,7 +471,7 @@ fn the_undo_of_step_two_puts_the_first_version_back() {
     let w = claimed(claim(&mut s, a, &k, 3600));
     assert!(w.leased_until.micros() > raventree_now_micros(&db) + 3_000_000_000);
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(steps, vec![1]);
+    assert_eq!(steps, vec![1, 4, 5, 6]);
     // and the step goes on again, cleanly
     db.sql().batch_execute(include_str!("../src/steps/0002-lease-within-life.sql")).unwrap();
     db.sql().batch_execute(include_str!("../src/steps/0003-renew-within-life.sql")).unwrap();
@@ -499,6 +500,189 @@ fn the_undo_of_step_three_puts_step_twos_renew_back() {
     let db = Db::new();
     db.sql().batch_execute(include_str!("../src/steps/0003-undo.sql")).unwrap();
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(steps, vec![1, 2]);
+    assert_eq!(steps, vec![1, 2, 4, 5, 6]);
     db.sql().batch_execute(include_str!("../src/steps/0003-renew-within-life.sql")).unwrap();
+}
+
+// ---- steps 4 to 6 ------------------------------------------------------------------------------------------------
+
+fn steps_present(db: &Db) -> Vec<i32> {
+    db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect()
+}
+
+#[test]
+fn a_send_that_asks_for_the_existing_task_is_told_where_it_is_and_changes_nothing() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let mut t = task(a, a, Start::In(Delay::new(3600).unwrap()), 60);
+    t.existing = Some(Existing::Return);
+    assert!(matches!(s.send(&t).unwrap(), SendResult::Accepted { .. }));
+    // the very same request: as before
+    assert!(matches!(s.send(&t).unwrap(), SendResult::AlreadyAccepted { .. }));
+    // the same id with other words, and no `existing`: refused, as before
+    let mut other = t.clone();
+    other.existing = None;
+    other.data = Payload::new(json!({"n": 2})).unwrap();
+    assert_eq!(s.send(&other).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken });
+    // the same id with other words, asking: told where it is, and that it is the sender's own
+    other.existing = Some(Existing::Return);
+    match s.send(&other).unwrap() {
+        SendResult::Exists { state: TaskState::Scheduled, yours: true, .. } => {}
+        a => panic!("{a:?}"),
+    }
+    // someone else's receipt: told where, and that it is not theirs
+    other.receipt = Receipt::random();
+    assert!(matches!(s.send(&other).unwrap(), SendResult::Exists { state: TaskState::Scheduled, yours: false, .. }));
+    // the task is what the first send made it
+    let n: i64 = db.sql().query_one("select count(*) from raventree.task where data = '{\"n\": 1}'", &[]).unwrap().get(0);
+    assert_eq!(n, 1);
+    // waiting, claimed, finished, expired
+    let mut t2 = task(a, a, Start::Now, 60);
+    t2.existing = Some(Existing::Return);
+    s.send(&t2).unwrap();
+    let mut o2 = t2.clone();
+    o2.data = Payload::new(json!({"n": 3})).unwrap();
+    assert!(matches!(s.send(&o2).unwrap(), SendResult::Exists { state: TaskState::Waiting, .. }));
+    let w = claimed(claim(&mut s, a, &k, 30));
+    assert!(matches!(s.send(&o2).unwrap(), SendResult::Exists { state: TaskState::Claimed, .. }));
+    finish(&mut s, a, &k, &w, vec![]);
+    assert!(matches!(s.send(&o2).unwrap(), SendResult::Exists { state: TaskState::Finished, yours: true, .. }));
+    let mut t3 = task(a, a, Start::Now, 1);
+    t3.existing = Some(Existing::Return);
+    s.send(&t3).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+    s.expire(10).unwrap();
+    let mut o3 = t3.clone();
+    o3.data = Payload::new(json!({"n": 4})).unwrap();
+    assert!(matches!(s.send(&o3).unwrap(), SendResult::Exists { state: TaskState::Expired, .. }));
+    // an id nobody has used is not "existing": it is simply accepted
+    let mut fresh = task(a, a, Start::Now, 60);
+    fresh.existing = Some(Existing::Return);
+    assert!(matches!(s.send(&fresh).unwrap(), SendResult::Accepted { .. }));
+    // a follow-up is a plain send: it may not ask (the types refuse it before the database is asked)
+    let mut again = t2.clone();
+    again.existing = Some(Existing::Return);
+    assert!(FollowUps::new(vec![again]).is_err());
+}
+
+#[test]
+fn peek_shows_what_waits_and_claims_nothing() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let (b, _) = address(&mut s);
+    let now = task(a, b, Start::Now, 60);
+    let later = task(a, b, Start::In(Delay::new(3600).unwrap()), 60);
+    let elsewhere = task(b, b, Start::Now, 60);
+    for t in [&now, &later, &elsewhere] {
+        s.send(t).unwrap();
+    }
+    let peek = |s: &mut Store, secret: &Secret, limit: u32| s.peek(&PeekReq { address: a, secret: secret.clone(), limit }).unwrap();
+    match peek(&mut s, &k, 10) {
+        PeekResult::Tasks { tasks, total } => {
+            assert_eq!(total, 2);
+            assert_eq!(tasks.len(), 2);
+            assert_eq!((tasks[0].id, tasks[0].state), (now.id, TaskState::Waiting));
+            assert_eq!((tasks[1].id, tasks[1].state), (later.id, TaskState::Scheduled));
+            assert_eq!(tasks[0].data, now.data);
+            assert!(tasks.iter().all(|t| t.attempt == 0 && t.leased_until.is_none() && t.kind == "task"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // looking twice changes nothing: the first claim is still attempt 1
+    peek(&mut s, &k, 10);
+    let w = claimed(claim(&mut s, a, &k, 30));
+    assert_eq!((w.id, w.attempt.get()), (now.id, 1));
+    match peek(&mut s, &k, 1) {
+        PeekResult::Tasks { tasks, total } => {
+            assert_eq!((tasks.len(), total), (1, 2), "the limit cuts the list and not the total");
+            assert_eq!((tasks[0].state, tasks[0].attempt), (TaskState::Claimed, 1));
+        }
+        other => panic!("{other:?}"),
+    }
+    // the wrong secret sees nothing, and the text of the task never holds the expiry address
+    assert_eq!(peek(&mut s, &Secret::random(), 10), PeekResult::BadSecret);
+    let text = serde_json::to_string(&peek(&mut s, &k, 10)).unwrap();
+    assert!(!text.contains(&b.uuid().to_string()));
+}
+
+#[test]
+fn ready_says_how_many_can_be_claimed_and_when_the_next_can_and_an_arrival_is_announced() {
+    let db = Db::new();
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let ready = |s: &mut Store, secret: &Secret| s.ready(&ReadyReq { address: a, secret: secret.clone() }).unwrap();
+    assert_eq!(ready(&mut s, &k), ReadyResult::Ready { ready: 0, next_at: None, next_in: None });
+    assert_eq!(ready(&mut s, &Secret::random()), ReadyResult::BadSecret);
+    let mut listener = Listener::connect(&db.params).unwrap();
+    s.send(&task(a, a, Start::In(Delay::new(120).unwrap()), 60)).unwrap();
+    assert_eq!(listener.arrivals(Duration::from_secs(5)).unwrap(), vec![a.uuid().to_string()], "an arrival is announced with its address");
+    match ready(&mut s, &k) {
+        ReadyResult::Ready { ready: 0, next_at: Some(_), next_in: Some(n) } => assert!((100_000_000..=120_000_000).contains(&n), "{n}"),
+        other => panic!("{other:?}"),
+    }
+    s.send(&task(a, a, Start::Now, 60)).unwrap();
+    assert!(matches!(ready(&mut s, &k), ReadyResult::Ready { ready: 1, .. }));
+    // nothing arrives: the listener waits its time and says none
+    listener.arrivals(Duration::from_millis(10)).unwrap();
+    assert!(listener.arrivals(Duration::from_millis(200)).unwrap().is_empty());
+    // a lease that ends before the task does is a moment to come back; one that ends with it is not
+    let w = claimed(claim(&mut s, a, &k, 30));
+    match ready(&mut s, &k) {
+        ReadyResult::Ready { ready: 0, next_in: Some(n), .. } => assert!(n < 120_000_000, "the later task is still the nearest: {n}"),
+        other => panic!("{other:?}"),
+    }
+    db.sql().batch_execute(&format!("update raventree.task set leased_until = expires_at where id = '{}'", w.id)).unwrap();
+    match ready(&mut s, &k) {
+        ReadyResult::Ready { ready: 0, next_in: Some(n), .. } => {
+            assert!(n > 100_000_000, "a lease that ends with its task is no moment to come back: {n}")
+        }
+        other => panic!("{other:?}"),
+    }
+    db.sql()
+        .batch_execute(&format!("update raventree.task set leased_until = now() + interval '5 seconds' where id = '{}'", w.id))
+        .unwrap();
+    match ready(&mut s, &k) {
+        ReadyResult::Ready { ready: 0, next_in: Some(n), .. } => assert!((1_000_000..=5_000_000).contains(&n), "{n}"),
+        other => panic!("{other:?}"),
+    }
+    // an expiry notice is an arrival too
+    let (b, _) = address(&mut s);
+    s.send(&task(b, a, Start::Now, 1)).unwrap();
+    listener.arrivals(Duration::from_millis(200)).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+    s.expire(10).unwrap();
+    assert_eq!(listener.arrivals(Duration::from_secs(2)).unwrap(), vec![a.uuid().to_string()]);
+}
+
+#[test]
+fn the_undo_of_steps_four_to_six_puts_the_older_functions_back_and_the_steps_go_on_again() {
+    let db = Db::new();
+    for undo in
+        [include_str!("../src/steps/0006-undo.sql"), include_str!("../src/steps/0005-undo.sql"), include_str!("../src/steps/0004-undo.sql")]
+    {
+        db.sql().batch_execute(undo).unwrap();
+    }
+    assert_eq!(steps_present(&db), vec![1, 2, 3]);
+    let mut s = db.store();
+    let (a, k) = address(&mut s);
+    let mut t = task(a, a, Start::Now, 60);
+    s.send(&t).unwrap();
+    t.data = Payload::new(json!({"n": 2})).unwrap();
+    t.existing = Some(Existing::Return);
+    assert_eq!(s.send(&t).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken }, "step 1's send again");
+    assert!(s.peek(&PeekReq { address: a, secret: k.clone(), limit: 5 }).is_err(), "there is no peek");
+    drop(s);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![4, 5, 6]);
+    // each step is safe to run twice
+    for step in [
+        include_str!("../src/steps/0004-send-existing.sql"),
+        include_str!("../src/steps/0005-peek.sql"),
+        include_str!("../src/steps/0006-ready.sql"),
+    ] {
+        db.sql().batch_execute(step).unwrap();
+    }
+    let mut s = db.store();
+    assert!(matches!(s.send(&t).unwrap(), SendResult::Exists { .. }));
 }

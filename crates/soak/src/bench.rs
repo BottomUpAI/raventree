@@ -24,6 +24,7 @@ fn new_task(to: Address, expiry: Address) -> NewTask {
         expiry_address: expiry,
         data: Payload::empty(),
         receipt: Receipt::random(),
+        existing: None,
     }
 }
 

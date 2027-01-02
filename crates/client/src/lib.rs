@@ -59,6 +59,19 @@ impl Client {
     pub fn lookup(&self, r: &LookupReq) -> Result<LookupResult, Error> {
         self.post("/v1/lookup", r, None)
     }
+    /// The live tasks at an address, without claiming any (needs the address's secret).
+    pub fn peek(&self, r: &PeekReq) -> Result<PeekResult, Error> {
+        self.post("/v1/peek", r, None)
+    }
+    /// How many tasks an address can claim now, and when the next becomes claimable.
+    pub fn ready(&self, r: &ReadyReq) -> Result<ReadyResult, Error> {
+        self.post("/v1/ready", r, None)
+    }
+    /// As `ready`, but the service holds its answer until something is claimable or `seconds` pass. The client's
+    /// own timeout must be longer than `seconds`, or this gives up first (an `Unreachable`, and the call is safe to repeat).
+    pub fn wait(&self, r: &WaitReq) -> Result<ReadyResult, Error> {
+        self.post("/v1/wait", r, None)
+    }
     /// Operator: make an address (or give `address` a new secret).
     pub fn issue(&self, admin_token: &str, address: Option<Address>) -> Result<Issued, Error> {
         self.post("/v1/admin/issue", &IssueReq { address }, Some(admin_token))
