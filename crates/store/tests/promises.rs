@@ -554,7 +554,7 @@ const PROMISES: &[Promise] = &[
         made_true_by: "`expire` (step 8) inserts the notice in the same transaction (`history_in` refuses an expiry without one) with an end of infinity, which the `lifetime` check allows for a notice.",
         check: notices_never_lapse,
         breaks: &[
-            Break { name: "notices-have-an-end", function: "expire", from: "            now(), 'infinity',\n", to: "            now(), case t.kind when 'task' then now() + interval '1 hour' else 'infinity' end,\n", also: None },
+            Break { name: "notices-have-an-end", function: "expire", from: "            case t.kind when 'task' then now() else t.not_before end, 'infinity',\n", to: "            case t.kind when 'task' then now() else t.not_before end, now() + interval '1 hour',\n", also: None },
             Break { name: "notice-goes-to-the-wrong-address", function: "expire", from: "values (v_notice, case t.kind when 'task' then t.expiry_address else t.address end, 'notice',", to: "values (v_notice, t.address, 'notice',", also: None },
         ],
     },

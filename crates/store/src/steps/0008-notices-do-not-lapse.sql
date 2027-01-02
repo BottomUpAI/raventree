@@ -20,7 +20,10 @@
 --     insert and update from now on.
 --   * Notices that are live now and still have an end lose it (below), so they do not lapse into dead letters either, and get a `pending` row.
 --   * A call of `expire` that is already running on the step-7 function when this commits can still make one notice that has an end. The new `expire` does not
---     let it end: a notice whose end has come is made again as a notice with no end and the same data (so it names the same task), never a dead letter.
+--     let it end: a notice whose end has come is made again as a notice with no end, the same data (so it names the same task) and the same start (so the hour it
+--     has waited counts), never a dead letter.
+--   * The scan for what is due says `expires_at < 'infinity'` too, which is what lets it use the index on ends (which leaves infinity out): notices and dead letters,
+--     which wait for ever, are not looked at by it.
 -- Dead letters that already exist stay where they are; nothing here makes them readable. A notice that is finished after its letter was made leaves the letter
 -- (and its row) where they are: the person was told, and is told once.
 --
@@ -75,7 +78,7 @@ declare
 begin
   for t in
 --m:expire-due-8
-    select * from raventree.task where expires_at <= now() order by expires_at limit p_limit
+    select * from raventree.task where expires_at <= now() and expires_at < 'infinity' order by expires_at limit p_limit
 --/m
     for update skip locked
   loop
@@ -89,10 +92,10 @@ begin
 --/m
 --m:expire-notice-8
     -- a task leaves a notice at its expiry address; a notice with an end (made by a call that began before this step) leaves a notice with none, that names the
-    -- same task, where it waited
+    -- same task, where it waited, and keeps the time it was made (so that the hour it has waited is not forgiven)
     insert into raventree.task (id, address, kind, not_before, expires_at, expiry_address, data)
     values (v_notice, case t.kind when 'task' then t.expiry_address else t.address end, 'notice',
-            now(), 'infinity',
+            case t.kind when 'task' then now() else t.not_before end, 'infinity',
             '00000000-0000-0000-0000-00000000dead',
             case t.kind when 'task' then jsonb_build_object('expired', t.id, 'address', t.address, 'attempts', t.attempt) else t.data end);
 --/m
@@ -101,8 +104,10 @@ begin
   end loop;
 
   -- A notice that was finished no longer waits to be told of.
-  delete from raventree.notice_alarm a
-   where a.state = 'pending' and not exists (select 1 from raventree.task n where n.id = a.notice);
+  delete from raventree.notice_alarm
+   where notice in (select a.notice from raventree.notice_alarm a
+                     where a.state = 'pending' and not exists (select 1 from raventree.task n where n.id = a.notice)
+                       for update skip locked);
 
   -- A notice that has waited an hour tells a person, once. The notice is not touched: it stays for its reader.
   for t in
