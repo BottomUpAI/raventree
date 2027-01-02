@@ -100,9 +100,9 @@ fn config() -> Config {
         let value = args.next().unwrap_or_else(|| die(&format!("{flag} needs a value")));
         match flag.as_str() {
             "--listen" => listen = Some(value),
-            "--db" if !value.contains("dbname") => {
-                die("--db must name a database with dbname=... (without it libpq looks for one named after the user); make an empty one first")
-            }
+            "--db" if !value.contains("dbname") => die(
+                "--db must name a database with dbname=... (without it libpq looks for one named after the user); make an empty one first",
+            ),
             "--db" => db = Some(value),
             "--admin-token-file" => token_file = Some(value),
             "--threads" => threads = value.parse().unwrap_or_else(|_| die("--threads is a number")),
@@ -256,7 +256,9 @@ fn expire_forever(db: &str, arrivals: &Arrivals) {
         // they are looked at again now and then, not only when a connection is made. A service that finds them weak stops.
         if last_look.elapsed() >= DURABILITY_RECHECK {
             last_look = std::time::Instant::now();
-            if let Err(StoreError::Refused(why)) = step(&mut store, db, |s| s.check_durability().map(|_| ExpireResult::Expired { count: 0 })) {
+            if let Err(StoreError::Refused(why)) =
+                step(&mut store, db, |s| s.check_durability().map(|_| ExpireResult::Expired { count: 0 }))
+            {
                 eprintln!("raventree-service: stopping: {why}");
                 std::process::exit(2);
             }

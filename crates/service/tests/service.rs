@@ -373,7 +373,10 @@ fn the_command_line_explains_itself_and_can_issue_an_address() {
     assert!(text.contains("--install-or-upgrade") && text.contains("--issue") && text.contains("--listen"), "{text}");
     let wrong = run(&["--listn", "127.0.0.1:1"]);
     assert_eq!(wrong.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("unknown flag --listn") && String::from_utf8_lossy(&wrong.stderr).contains("--install-or-upgrade"));
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("unknown flag --listn")
+            && String::from_utf8_lossy(&wrong.stderr).contains("--install-or-upgrade")
+    );
     let nameless = run(&["--listen", "127.0.0.1:1", "--db", "host=127.0.0.1 user=x"]);
     assert_eq!(nameless.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&nameless.stderr).contains("dbname="), "{}", String::from_utf8_lossy(&nameless.stderr));
@@ -392,10 +395,13 @@ fn the_command_line_explains_itself_and_can_issue_an_address() {
     assert_eq!(again.status.code(), Some(0));
     let new_secret: Issued = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(new_secret.address, got.address);
-    assert!(matches!(
-        c.claim(&ClaimReq { address: got.address, secret: got.secret.clone(), lease: Lease::new(5).unwrap() }).unwrap(),
-        ClaimResult::BadSecret
-    ), "the old secret must stop working when the address is issued again");
+    assert!(
+        matches!(
+            c.claim(&ClaimReq { address: got.address, secret: got.secret.clone(), lease: Lease::new(5).unwrap() }).unwrap(),
+            ClaimResult::BadSecret
+        ),
+        "the old secret must stop working when the address is issued again"
+    );
     assert!(matches!(
         c.claim(&ClaimReq { address: got.address, secret: new_secret.secret, lease: Lease::new(5).unwrap() }).unwrap(),
         ClaimResult::Claimed { .. }

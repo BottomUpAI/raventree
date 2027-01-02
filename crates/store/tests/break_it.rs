@@ -474,7 +474,10 @@ fn an_upgrade_that_cannot_get_a_lock_gives_up_changes_nothing_and_holds_no_write
     drop(stuck);
     assert!(sent.is_ok(), "{sent:?}");
     // a sender that was held would be let go only when the upgrade gave up
-    assert!(sent_at + Duration::from_millis(300) < upgrade_ended, "a sender waited {waited:?} behind the upgrade, and was let go only as it ended");
+    assert!(
+        sent_at + Duration::from_millis(300) < upgrade_ended,
+        "a sender waited {waited:?} behind the upgrade, and was let go only as it ended"
+    );
     assert!(took < Duration::from_secs(10), "the upgrade waited {took:?}");
     let e = r.expect_err("the upgrade cannot have got its lock").to_string();
     assert!(e.contains("nothing was changed") && e.contains("again"), "{e}");

@@ -50,7 +50,8 @@ fn main() {
         let a = &args[i];
         match a.as_str() {
             "--once" => flags.push((a.clone(), None)),
-            "--service" | "--canary" | "--make-canary" | "--admin-token-file" | "--dead-secret-file" | "--alarm-cmd" | "--every" | "--grace" | "--repeat-minutes" => {
+            "--service" | "--canary" | "--make-canary" | "--admin-token-file" | "--dead-secret-file" | "--alarm-cmd" | "--every"
+            | "--grace" | "--repeat-minutes" => {
                 i += 1;
                 flags.push((a.clone(), Some(args.get(i).cloned().unwrap_or_else(|| die(&format!("{a} needs a value"))))));
             }
@@ -60,7 +61,9 @@ fn main() {
     }
     let all = |n: &str| flags.iter().filter(|(k, _)| k == n).filter_map(|(_, v)| v.clone()).collect::<Vec<_>>();
     let one = |n: &str| all(n).pop();
-    let num = |n: &str, d: u64| one(n).map(|v| v.parse().unwrap_or_else(|_| die(&format!("{n} is a number of seconds (or minutes)")))).unwrap_or(d);
+    let num = |n: &str, d: u64| {
+        one(n).map(|v| v.parse().unwrap_or_else(|_| die(&format!("{n} is a number of seconds (or minutes)")))).unwrap_or(d)
+    };
     let services = all("--service");
     if services.is_empty() {
         die("--service HOST:PORT is needed");
@@ -77,8 +80,9 @@ fn main() {
     }
 
     let canary_file = one("--canary").unwrap_or_else(|| die("--canary FILE is needed (make it with --make-canary)"));
-    let issued: Issued = serde_json::from_str(&std::fs::read_to_string(&canary_file).unwrap_or_else(|e| die(&format!("{canary_file}: {e}"))))
-        .unwrap_or_else(|e| die(&format!("{canary_file}: {e}")));
+    let issued: Issued =
+        serde_json::from_str(&std::fs::read_to_string(&canary_file).unwrap_or_else(|e| die(&format!("{canary_file}: {e}"))))
+            .unwrap_or_else(|e| die(&format!("{canary_file}: {e}")));
     let dead = one("--dead-secret-file").map(|f| {
         let s = std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
         // the file may be the JSON `--issue` printed, or the bare hex
@@ -119,6 +123,7 @@ fn main() {
 
 fn write_private(path: &str, text: &str) {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    let mut f =
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     f.write_all(text.as_bytes()).unwrap_or_else(|e| die(&format!("{path}: {e}")));
 }

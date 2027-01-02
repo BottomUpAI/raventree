@@ -159,7 +159,8 @@ pub fn tick(door: &mut dyn Door, cfg: &Config, st: &mut State) -> Vec<Finding> {
             found.push(Finding::CanaryLate { waited_secs: since.elapsed().as_secs() });
         }
     }
-    if st.waiting.is_none() && !st.no_new_canary && !found.iter().any(|f| matches!(f, Finding::Unreachable(_) | Finding::CanarySecretWrong)) {
+    if st.waiting.is_none() && !st.no_new_canary && !found.iter().any(|f| matches!(f, Finding::Unreachable(_) | Finding::CanarySecretWrong))
+    {
         let t = NewTask {
             id: TaskId::random(),
             address: *addr,

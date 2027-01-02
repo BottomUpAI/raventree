@@ -175,10 +175,8 @@ pub fn weak_durability(fsync: &str, synchronous_commit: &str, full_page_writes: 
 }
 
 fn check_durability(client: &mut Client) -> Result<(), Error> {
-    let row = client.query_one(
-        "select current_setting('fsync'), current_setting('synchronous_commit'), current_setting('full_page_writes')",
-        &[],
-    )?;
+    let row = client
+        .query_one("select current_setting('fsync'), current_setting('synchronous_commit'), current_setting('full_page_writes')", &[])?;
     match weak_durability(row.get(0), row.get(1), row.get(2)) {
         Some(why) => Err(Error::Refused(why)),
         None => Ok(()),

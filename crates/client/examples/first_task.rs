@@ -56,12 +56,20 @@ fn main() {
 
     // 4. Renew for as long as the work needs. `Late` means the lease already ended: the task may be another
     //    worker's now, so stop; `lookup` afterwards says what became of it.
-    let renew = RenewReq { address: work.address, secret: work.secret.clone(), id: got.id, attempt: got.attempt, lease: Lease::new(60).unwrap() };
+    let renew =
+        RenewReq { address: work.address, secret: work.secret.clone(), id: got.id, attempt: got.attempt, lease: Lease::new(60).unwrap() };
     println!("renew: {:?}", c.renew(&renew).unwrap_or_else(|e| ok("renew", e)));
 
     // 5. Finish, with what came of it. Repeating a finish says AlreadyFinished. Side effects you cause before
     //    finishing can happen twice if the lease is lost first: make them safe to repeat.
-    let fin = FinishReq { address: work.address, secret: work.secret.clone(), id: got.id, attempt: got.attempt, result: Payload::new(json!({"done": true})).unwrap(), follow_ups: FollowUps::default() };
+    let fin = FinishReq {
+        address: work.address,
+        secret: work.secret.clone(),
+        id: got.id,
+        attempt: got.attempt,
+        result: Payload::new(json!({"done": true})).unwrap(),
+        follow_ups: FollowUps::default(),
+    };
     println!("finish: {:?}", c.finish(&fin).unwrap_or_else(|e| ok("finish", e)));
 
     // 6. What the sender sees: the task, and what it was finished with.
@@ -69,7 +77,16 @@ fn main() {
     println!("recall: {:?}", c.recall(&look).unwrap_or_else(|e| ok("recall", e)));
 
     // 7. A task nobody claims expires, and a notice (carrying the task's id, its address and its attempt count, not its data) goes to its expiry address.
-    let lost = NewTask { id: TaskId::random(), address: work.address, start: Start::Now, lifetime: Lifetime::new(1).unwrap(), expiry_address: expiry.address, data: Payload::new(json!({"say": "nobody comes"})).unwrap(), receipt: Receipt::random(), existing: None };
+    let lost = NewTask {
+        id: TaskId::random(),
+        address: work.address,
+        start: Start::Now,
+        lifetime: Lifetime::new(1).unwrap(),
+        expiry_address: expiry.address,
+        data: Payload::new(json!({"say": "nobody comes"})).unwrap(),
+        receipt: Receipt::random(),
+        existing: None,
+    };
     c.send_until_answered(&lost, Duration::from_secs(30)).unwrap_or_else(|e| ok("send", e));
     let w = WaitReq { address: expiry.address, secret: expiry.secret.clone(), seconds: 20 };
     println!("wait for the notice: {:?}", c.wait(&w).unwrap_or_else(|e| ok("wait", e)));

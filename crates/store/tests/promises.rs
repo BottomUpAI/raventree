@@ -404,7 +404,9 @@ fn exists_never_shows_data(db: &Db) -> Result<(), String> {
         .0;
     let keys: Vec<&str> = raw.as_object().map(|o| o.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
     let allowed = ["result", "yours", "state", "not_before", "expires_at"];
-    expect(raw["result"] == "exists" && raw["state"].is_string() && raw["yours"] == false, || format!("a stranger asking was not told `exists`: {raw}"))?;
+    expect(raw["result"] == "exists" && raw["state"].is_string() && raw["yours"] == false, || {
+        format!("a stranger asking was not told `exists`: {raw}")
+    })?;
     expect(keys.iter().all(|k| allowed.contains(k)), || format!("the answer to a stranger has {keys:?}"))
 }
 
@@ -661,8 +663,5 @@ const NOT_YET: &[(usize, &str)] = &[];
 
 /// Promises made true outside the store, each with the test file that shows it (and fails it when it is broken). The test reads
 /// the file, so a promise cannot name a test that is not there.
-const OUTSIDE: &[(usize, &str, &str)] = &[(
-    7,
-    include_str!("../../watch/tests/watch.rs"),
-    "when_nothing_is_expiring_tasks_the_canary_does_not_come_back_and_it_is_said",
-)];
+const OUTSIDE: &[(usize, &str, &str)] =
+    &[(7, include_str!("../../watch/tests/watch.rs"), "when_nothing_is_expiring_tasks_the_canary_does_not_come_back_and_it_is_said")];
