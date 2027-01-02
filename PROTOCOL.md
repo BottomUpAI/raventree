@@ -42,6 +42,8 @@ These came from the first real user, a work queue, and each is a numbered schema
 
 10. **Recall.** The holder of a task's receipt can read the task back, whatever became of it: its data, its state, how many claims it had, what it was finished with, or the id of its notice. Look up says what became of a task; recall says what it was. Without it, the one who is told of an expiry holds an id, the address and a count of attempts, and nothing else. (A notice goes to the expiry address the sender named; that party has no receipt, so it reads only the notice.)
 
+11. **Notices that do not lapse.** (Step 8.) An expiry notice has no end (`expires_at` is infinity, as for a dead letter), so the hour a reader may be away is not a limit. A lease on a notice is as long as the reader asks. Notices that were live with an end when the step was applied lose it. Undoing the step makes new notices mortal again; the ones already made stay as they are.
+
 ## Delays and dependencies
 
 The base knows about start times and nothing about dependencies. Waiting for other tasks is an ordinary task that looks and decides:
@@ -63,8 +65,8 @@ Work longer than an hour is the same pattern: one task starts it, and others che
 3. Every task ends exactly once: finished or expired.
 4. An answer from a lease that has ended is refused.
 5. **A lease never outlasts its task.** The `leased_until` that claim and renew return is the earlier of the lease asked for and the task's `expires_at`. A worker may rely on it: the time it is given is the time it really has, and when it runs out because the task ended, the task is expired, not put back in the queue. (A dead letter has no end, so its lease is as asked.)
-6. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire.
-7. **A person is told of a dead letter, and of expiry that has stopped, by the watcher and only while it runs.** Nothing in the store does this: a dead letter is a row that waits at its address (`…dead`) until someone issues that address a secret and looks. `raventree-watch` is that someone (`crates/watch`): every minute it sends a task meant to expire and raises an alarm if its notice does not come back, and raises one for any dead letter. It is a separate program: if it is not running, or its alarm command goes nowhere, no one is told.
+6. **An expiry notice is itself a task, and it never expires.** It waits at its address until someone finishes it, however long that takes: a reader that is away for a day makes the notice late, never lost. (Before step 8 a notice lived an hour like any task and, unread, became a dead letter that named only the notice; those that exist stay. Nothing is made into a dead letter now.)
+7. **A person is told of a dead letter, and of expiry that has stopped, by the watcher and only while it runs.** Nothing in the store does this: a dead letter is a row that waits at its address (`…dead`) until someone issues that address a secret and looks. `raventree-watch` is that someone (`crates/watch`): every minute it sends a task meant to expire and raises an alarm if its notice does not come back, and raises one for any dead letter that still exists. It does not look at a notice that waits: a notice nobody reads for a long time is the reader's to report (the reader knows how long is long). It is a separate program: if it is not running, or its alarm command goes nowhere, no one is told.
 
 ## What it does not promise
 

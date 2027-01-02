@@ -20,14 +20,14 @@ pub const MUTANTS: &[Mutant] = &[
     },
     Mutant {
         name: "expiry-only-deletes",
-        marker: "expire-history",
+        marker: "expire-history-8",
         replacement: "    delete from raventree.task where id = t.id;\n",
         what: "Expire deletes the task and writes no history",
     },
-    Mutant { name: "notice-dropped", marker: "expire-notice", replacement: "", what: "Expire writes history but sends no notice" },
+    Mutant { name: "notice-dropped", marker: "expire-notice-8", replacement: "", what: "Expire writes history but sends no notice" },
     Mutant {
         name: "expires-early",
-        marker: "expire-due",
+        marker: "expire-due-8",
         replacement:
             "    select * from raventree.task where expires_at <= now() + interval '3 seconds' order by expires_at limit p_limit\n",
         what: "Expire takes tasks three seconds before they are due",
@@ -76,8 +76,8 @@ pub const MUTANTS: &[Mutant] = &[
     },
     Mutant {
         name: "lifetime-unchecked",
-        marker: "lifetime",
-        replacement: "  add constraint lifetime check (true),\n",
+        marker: "lifetime-8",
+        replacement: "alter table raventree.task add constraint lifetime check (true);\n",
         what: "The database accepts a task that lives longer than an hour",
     },
 ];

@@ -16,13 +16,16 @@ struct Db {
 
 impl Db {
     fn new() -> Db {
+        Db::with(&full_schema())
+    }
+    fn with(schema: &str) -> Db {
         let admin = std::env::var("RAVENTREE_TEST_DB")
             .expect("set RAVENTREE_TEST_DB, e.g. \"host=127.0.0.1 port=5432 user=postgres password=...\" (a superuser, no dbname)");
         let name = format!("rv_{}", TaskId::random().uuid().simple());
         let mut c = Client::connect(&format!("{admin} dbname=postgres"), NoTls).unwrap();
         c.batch_execute(&format!("create database {name}")).unwrap();
         let params = format!("{admin} dbname={name}");
-        install(&params, &full_schema()).unwrap();
+        install(&params, schema).unwrap();
         Db { admin, name, params }
     }
     fn store(&self) -> Store {
@@ -275,29 +278,54 @@ fn expiry_moves_the_task_to_history_and_sends_one_notice() {
 }
 
 #[test]
-fn a_notice_that_expires_becomes_a_dead_letter_that_never_expires() {
+fn a_notice_has_no_end_and_is_never_made_into_a_dead_letter() {
     let db = Db::new();
     let mut s = db.store();
     let (a, _) = address(&mut s);
-    let (e, _) = address(&mut s);
-    let dead_key = Secret::random();
-    s.issue(Address::DEAD_LETTER, &dead_key).unwrap();
+    let (e, ek) = address(&mut s);
     s.send(&task(a, e, Start::Now, 1)).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     s.expire(100).unwrap();
-    // Move the notice's whole life an hour into the past (a test may switch triggers off; the store never does).
     let mut c = db.sql();
-    c.batch_execute(
-        "set session_replication_role = replica;
-         update raventree.task set not_before = not_before - interval '2 hours', expires_at = expires_at - interval '2 hours' where kind = 'notice';",
-    )
-    .unwrap();
-    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
-    let kinds: Vec<String> = c.query("select kind::text from raventree.task", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(kinds, vec!["dead"]);
-    let d = claimed(claim(&mut s, Address::DEAD_LETTER, &dead_key, 30));
-    assert_eq!(d.expires_at, Expires::Never);
+    let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(ends, vec!["infinity"]);
+    // a day and more without a reader: time passes for it, and nothing happens
+    c.batch_execute("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '3 days' where kind = 'notice';").unwrap();
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    let kinds: Vec<String> = c.query("select kind::text from raventree.task", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(kinds, vec!["notice"]);
+    let n = claimed(claim(&mut s, e, &ek, 3600));
+    assert_eq!(n.expires_at, Expires::Never);
+    assert_eq!(finish(&mut s, e, &ek, &n, vec![]), FinishResult::Finished);
+}
+
+#[test]
+fn a_notice_made_before_step_eight_loses_its_end_at_the_step_and_does_not_lapse() {
+    let db = Db::with(&{
+        let mut old = raventree_store::SCHEMA.to_string();
+        for (n, sql) in raventree_store::STEPS.iter().filter(|(n, _)| *n < 8) {
+            let _ = n;
+            old.push('\n');
+            old.push_str(sql);
+        }
+        old
+    });
+    let mut s = db.store();
+    let (a, _) = address(&mut s);
+    let (e, ek) = address(&mut s);
+    s.send(&task(a, e, Start::Now, 1)).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    s.expire(100).unwrap();
+    let mut c = db.sql();
+    let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_ne!(ends, vec!["infinity"], "step 7 gave the notice an hour");
+    assert_eq!(upgrade(&db.params).unwrap(), vec![8]);
+    let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(ends, vec!["infinity"]);
+    c.batch_execute("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '3 hours' where kind = 'notice';").unwrap();
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    let n = claimed(claim(&mut s, e, &ek, 30));
+    assert_eq!(n.expires_at, Expires::Never);
 }
 
 #[test]
@@ -448,7 +476,7 @@ fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
     let old = claimed(claim(&mut s, a, &k, 3600));
     assert!(old.leased_until.micros() > raventree_now_micros(&db) + 3_000_000_000, "the first version hands out the hour");
     drop(s);
-    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3, 4, 5, 6, 7]);
+    assert_eq!(upgrade(&db.params).unwrap(), vec![2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(upgrade(&db.params).unwrap(), Vec::<i32>::new(), "a second run has nothing to do");
     let mut s = db.store();
     let t = task(a, a, Start::Now, 10);
@@ -457,7 +485,7 @@ fn a_database_from_before_the_step_is_brought_up_to_date_by_upgrade() {
     let w = claimed(claim(&mut s, a, &k, 3600));
     assert!(w.leased_until.micros() < raventree_now_micros(&db) + 11_000_000);
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(steps, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(steps, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]
@@ -471,7 +499,7 @@ fn the_undo_of_step_two_puts_the_first_version_back() {
     let w = claimed(claim(&mut s, a, &k, 3600));
     assert!(w.leased_until.micros() > raventree_now_micros(&db) + 3_000_000_000);
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(steps, vec![1, 4, 5, 6, 7]);
+    assert_eq!(steps, vec![1, 4, 5, 6, 7, 8]);
     // and the step goes on again, cleanly
     db.sql().batch_execute(include_str!("../src/steps/0002-lease-within-life.sql")).unwrap();
     db.sql().batch_execute(include_str!("../src/steps/0003-renew-within-life.sql")).unwrap();
@@ -500,7 +528,7 @@ fn the_undo_of_step_three_puts_step_twos_renew_back() {
     let db = Db::new();
     db.sql().batch_execute(include_str!("../src/steps/0003-undo.sql")).unwrap();
     let steps: Vec<i32> = db.sql().query("select n from raventree.schema_step order by n", &[]).unwrap().iter().map(|r| r.get(0)).collect();
-    assert_eq!(steps, vec![1, 2, 4, 5, 6, 7]);
+    assert_eq!(steps, vec![1, 2, 4, 5, 6, 7, 8]);
     db.sql().batch_execute(include_str!("../src/steps/0003-renew-within-life.sql")).unwrap();
 }
 
@@ -681,7 +709,7 @@ fn the_undo_of_steps_four_to_six_puts_the_older_functions_back_and_the_steps_go_
     ] {
         db.sql().batch_execute(undo).unwrap();
     }
-    assert_eq!(steps_present(&db), vec![1, 2, 3]);
+    assert_eq!(steps_present(&db), vec![1, 2, 3, 8]);
     let mut s = db.store();
     let (a, k) = address(&mut s);
     let mut t = task(a, a, Start::Now, 60);
