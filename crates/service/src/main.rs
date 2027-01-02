@@ -97,11 +97,16 @@ enum Job {
 /// change asks the store again. Only a hint; the waiter also gives up waiting after a few seconds and asks anyway.
 #[derive(Default)]
 struct Arrivals {
-    seen: Mutex<HashMap<String, u64>>,
+    /// address -> (arrivals counted, waiters now open). An entry exists only while someone waits on it.
+    seen: Mutex<HashMap<String, (u64, usize)>>,
     bell: Condvar,
 }
 
 /// The longest a waiter sleeps without asking again, so a missed nudge (a dropped listener) costs this much and no more.
+/// Waits that may be open at once; the rest of the connections stay for sends, claims and finishes, so a crowd of idle
+/// consumers cannot keep the sends that would wake them from being accepted.
+const MAX_WAITERS: usize = 128;
+
 const WAIT_RECHECK: Duration = Duration::from_secs(5);
 
 type Reply = (u16, String);
@@ -224,8 +229,12 @@ fn listen_forever(db: &str, arrivals: &Arrivals) {
 fn ring(a: &Arrivals, address: Option<&str>) {
     let mut seen = a.seen.lock().unwrap();
     match address {
-        Some(addr) => *seen.entry(addr.to_string()).or_default() += 1,
-        None => seen.values_mut().for_each(|n| *n += 1),
+        Some(addr) => {
+            if let Some(e) = seen.get_mut(addr) {
+                e.0 += 1;
+            }
+        }
+        None => seen.values_mut().for_each(|e| e.0 += 1),
     }
     a.bell.notify_all();
 }
@@ -366,12 +375,15 @@ fn route(req: Request, cfg: &Config, tx: &SyncSender<Work>, arrivals: &Arrivals)
 }
 
 fn ask(job: Job, tx: &SyncSender<Work>) -> Reply {
+    ask_within(job, tx, Duration::from_secs(60))
+}
+
+fn ask_within(job: Job, tx: &SyncSender<Work>, limit: Duration) -> Reply {
     let (reply, wait) = sync_channel(1);
     if tx.try_send(Work { job, reply }).is_err() {
         return (503, error_body("busy; try again"));
     }
-    wait.recv_timeout(Duration::from_secs(60))
-        .unwrap_or((503, error_body("no answer from the store in time; the call may or may not have happened")))
+    wait.recv_timeout(limit).unwrap_or((503, error_body("no answer from the store in time; the call may or may not have happened")))
 }
 
 /// `ready`, held back until something can be claimed, the time the store names for the next one, or the limit. This
@@ -386,10 +398,31 @@ fn wait(body: &[u8], tx: &SyncSender<Work>, arrivals: &Arrivals) -> Reply {
     }
     let key = q.address.uuid().to_string();
     let end = Instant::now() + Duration::from_secs(q.seconds as u64);
+    {
+        let mut seen = arrivals.seen.lock().unwrap();
+        if seen.values().map(|e| e.1).sum::<usize>() >= MAX_WAITERS {
+            return (503, error_body("too many waits are open; ask again soon"));
+        }
+        seen.entry(key.clone()).or_default().1 += 1;
+    }
+    let out = wait_loop(&q, &key, end, tx, arrivals);
+    let mut seen = arrivals.seen.lock().unwrap();
+    if let Some(e) = seen.get_mut(&key) {
+        e.1 -= 1;
+        if e.1 == 0 {
+            seen.remove(&key);
+        }
+    }
+    out
+}
+
+fn wait_loop(q: &WaitReq, key: &str, end: Instant, tx: &SyncSender<Work>, arrivals: &Arrivals) -> Reply {
     loop {
         // take the count before asking, so an arrival between the question and the sleep is not missed
-        let before = arrivals.seen.lock().unwrap().get(&key).copied().unwrap_or(0);
-        let (code, text) = ask(Job::Ready(ReadyReq { address: q.address, secret: q.secret.clone() }), tx);
+        let before = arrivals.seen.lock().unwrap().get(key).map_or(0, |e| e.0);
+        // the look may not outlast the wait: one second more than what is left, at least
+        let limit = end.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)) + Duration::from_secs(1);
+        let (code, text) = ask_within(Job::Ready(ReadyReq { address: q.address, secret: q.secret.clone() }), tx, limit);
         let left = end.saturating_duration_since(Instant::now());
         let next = match serde_json::from_str::<ReadyResult>(&text) {
             Ok(ReadyResult::Ready { ready: 0, next_in, .. }) if code == 200 => next_in,
@@ -404,7 +437,7 @@ fn wait(body: &[u8], tx: &SyncSender<Work>, arrivals: &Arrivals) -> Reply {
             sleep = sleep.min(Duration::from_micros(gap + 1000));
         }
         let seen = arrivals.seen.lock().unwrap();
-        let _ = arrivals.bell.wait_timeout_while(seen, sleep, |m| m.get(&key).copied().unwrap_or(0) == before);
+        let _ = arrivals.bell.wait_timeout_while(seen, sleep, |m| m.get(key).map_or(0, |e| e.0) == before);
     }
 }
 

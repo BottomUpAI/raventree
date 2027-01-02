@@ -601,6 +601,24 @@ fn peek_shows_what_waits_and_claims_nothing() {
         }
         other => panic!("{other:?}"),
     }
+    // the biggest limit a caller can ask for is capped, not refused; none asks for none
+    match peek(&mut s, &k, u32::MAX) {
+        PeekResult::Tasks { tasks, .. } => assert_eq!(tasks.len(), 2),
+        other => panic!("{other:?}"),
+    }
+    match peek(&mut s, &k, 0) {
+        PeekResult::Tasks { tasks, total } => assert_eq!((tasks.len(), total), (0, 2)),
+        other => panic!("{other:?}"),
+    }
+    // a task past its deadline that the sweep has not yet moved is not listed or counted, as claim would not take it
+    let brief = task(a, b, Start::Now, 1);
+    s.send(&brief).unwrap();
+    assert!(matches!(peek(&mut s, &k, 10), PeekResult::Tasks { total: 3, .. }));
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    match peek(&mut s, &k, 10) {
+        PeekResult::Tasks { tasks, total } => assert_eq!((tasks.len(), total), (2, 2)),
+        other => panic!("{other:?}"),
+    }
     // the wrong secret sees nothing, and the text of the task never holds the expiry address
     assert_eq!(peek(&mut s, &Secret::random(), 10), PeekResult::BadSecret);
     let text = serde_json::to_string(&peek(&mut s, &k, 10)).unwrap();
@@ -630,7 +648,9 @@ fn ready_says_how_many_can_be_claimed_and_when_the_next_can_and_an_arrival_is_an
     // a lease that ends before the task does is a moment to come back; one that ends with it is not
     let w = claimed(claim(&mut s, a, &k, 30));
     match ready(&mut s, &k) {
-        ReadyResult::Ready { ready: 0, next_in: Some(n), .. } => assert!(n < 120_000_000, "the later task is still the nearest: {n}"),
+        ReadyResult::Ready { ready: 0, next_in: Some(n), .. } => {
+            assert!(n < 40_000_000, "the lease, not the later task, is the nearest: {n}")
+        }
         other => panic!("{other:?}"),
     }
     db.sql().batch_execute(&format!("update raventree.task set leased_until = expires_at where id = '{}'", w.id)).unwrap();

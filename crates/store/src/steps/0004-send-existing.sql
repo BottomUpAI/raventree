@@ -26,14 +26,14 @@ declare
 begin
   select not_before, expires_at, leased_until, receipt_hash into t from raventree.task where id = p_id;
   if found then
-    return jsonb_build_object('result', 'exists', 'yours', t.receipt_hash = p_receipt,
+    return jsonb_build_object('result', 'exists', 'yours', coalesce(t.receipt_hash = p_receipt, false),
       'state', case when t.leased_until > now() then 'claimed' when t.not_before > now() then 'scheduled' else 'waiting' end,
       'not_before', raventree._us(t.not_before), 'expires_at', raventree._us(t.expires_at));
   end if;
   select not_before, expires_at, outcome, receipt_hash into h from raventree.history where id = p_id;
   if found then
-    return jsonb_build_object('result', 'exists', 'yours', h.receipt_hash = p_receipt, 'state', h.outcome,
-      'not_before', raventree._us(h.not_before), 'expires_at', raventree._us(h.expires_at));
+    return jsonb_build_object('result', 'exists', 'yours', coalesce(h.receipt_hash = p_receipt, false), 'state', h.outcome,
+      'not_before', raventree._us(h.not_before), 'expires_at', raventree._us(coalesce(h.expires_at, h.not_before)));
   end if;
   return null;
 end $$;
