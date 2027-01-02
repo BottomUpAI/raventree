@@ -88,6 +88,7 @@ enum Job {
     Finish(FinishReq),
     Lookup(LookupReq),
     Peek(PeekReq),
+    Recall(LookupReq),
     Ready(ReadyReq),
     Issue(IssueReq),
 }
@@ -154,6 +155,7 @@ fn database_worker(rx: &Mutex<Receiver<Work>>, db: &str) {
             Job::Finish(q) => s.finish(&q).map(|a| json(&a)),
             Job::Lookup(q) => s.lookup(&q).map(|a| json(&a)),
             Job::Peek(q) => s.peek(&q).map(|a| json(&a)),
+            Job::Recall(q) => s.recall(&q).map(|a| json(&a)),
             Job::Ready(q) => s.ready(&q).map(|a| json(&a)),
             Job::Issue(q) => {
                 let (address, secret) = (q.address.unwrap_or_else(Address::random), Secret::random());
@@ -347,6 +349,7 @@ fn route(req: Request, cfg: &Config, tx: &SyncSender<Work>, arrivals: &Arrivals)
         ("POST", "/v1/finish") => parse(&req.body, Job::Finish),
         ("POST", "/v1/lookup") => parse(&req.body, Job::Lookup),
         ("POST", "/v1/peek") => parse(&req.body, Job::Peek),
+        ("POST", "/v1/recall") => parse(&req.body, Job::Recall),
         ("POST", "/v1/ready") => parse(&req.body, Job::Ready),
         ("POST", "/v1/wait") => return wait(&req.body, tx, arrivals),
         ("POST", "/v1/admin/issue") => match (&cfg.admin_token, &req.bearer) {

@@ -21,6 +21,7 @@ pub const STEPS: &[(i32, &str)] = &[
     (4, include_str!("steps/0004-send-existing.sql")),
     (5, include_str!("steps/0005-peek.sql")),
     (6, include_str!("steps/0006-ready.sql")),
+    (7, include_str!("steps/0007-recall.sql")),
 ];
 
 /// Step 1 and every step after it, as one text: what a new database is given. Tests that break the store
@@ -179,6 +180,10 @@ impl Store {
     /// The live tasks at an address, without claiming any. Needs step 5.
     pub fn peek(&mut self, r: &PeekReq) -> Result<PeekResult, Error> {
         self.call_unprepared("select raventree.peek($1)", r)
+    }
+    /// A sender's own task read back, data and all, by its receipt. Needs step 7.
+    pub fn recall(&mut self, r: &LookupReq) -> Result<RecallResult, Error> {
+        self.call_unprepared("select raventree.recall($1)", r)
     }
     /// What can be claimed at an address now, and when the next one can. Needs step 6.
     pub fn ready(&mut self, r: &ReadyReq) -> Result<ReadyResult, Error> {

@@ -32,13 +32,15 @@ The store also keeps two fields of its own: `leased_until` and `attempt`.
 5. **Expire.** Done by the store alone. The task moves to history and a notice goes to its expiry address, in one transaction.
 6. **Look up.** Tells a sender what became of a task it sent: scheduled, waiting, claimed, finished (with its result) or expired.
 
-## Three more, added after the first build
+## Four more, added after the first build
 
-These came from the first real user, a work queue, and each is a numbered schema step (`crates/store/src/steps/`, with an undo). None changes the meaning of the six above.
+These came from the first real user, a work queue, and each is a numbered schema step (`crates/store/src/steps/`, with an undo). None changes the meaning of the six above. Recall is the one that lets a reader of expiry notices act on them.
 
 7. **Send, asking for what exists.** A send may carry `"existing": "return"`. If its id is already used by a *different* request, it is not refused as `id_taken`: the answer is `exists`, with where that task is now (scheduled, waiting, claimed, finished, expired), whether the sender holds its receipt, and its start and end. Never its data or result. The same request again is still `already_accepted`. A follow-up sent by Finish may not ask: it is a plain send.
 8. **Peek.** The live tasks at an address, oldest start first, with their data and state, changing nothing: no claim, no lease, no attempt. It takes the address's secret, as Claim does.
 9. **Ready and wait.** How many tasks an address can claim now, and when the next one can (a start that has not come, or a lease that ends before its task does). The service can hold the answer back for up to 30 seconds until something is claimable: an arrival wakes it at once (a `NOTIFY` at commit, which is only a nudge; a missed one costs at most five seconds), and a start time falling due wakes it on the store's clock. The answer is a hint to claim, not a promise: Claim decides.
+
+10. **Recall.** The holder of a task's receipt can read the task back, whatever became of it: its data, its state, how many claims it had, what it was finished with, or the id of its notice. Look up says what became of a task; recall says what it was. Without it, the one who is told of an expiry holds an id and nothing else.
 
 ## Delays and dependencies
 

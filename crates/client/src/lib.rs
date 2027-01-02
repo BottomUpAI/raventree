@@ -59,6 +59,10 @@ impl Client {
     pub fn lookup(&self, r: &LookupReq) -> Result<LookupResult, Error> {
         self.post("/v1/lookup", r, None)
     }
+    /// Read back a task this sender sent, data and all, by its receipt.
+    pub fn recall(&self, r: &LookupReq) -> Result<RecallResult, Error> {
+        self.post("/v1/recall", r, None)
+    }
     /// The live tasks at an address, without claiming any (needs the address's secret).
     pub fn peek(&self, r: &PeekReq) -> Result<PeekResult, Error> {
         self.post("/v1/peek", r, None)

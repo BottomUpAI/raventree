@@ -258,6 +258,10 @@ fn the_service_peeks_readies_and_answers_an_existing_send() {
         c.claim(&ClaimReq { address: a.address, secret: a.secret.clone(), lease: Lease::new(30).unwrap() }).unwrap(),
         ClaimResult::Claimed { .. }
     ));
+    assert!(matches!(
+        c.recall(&LookupReq { id: t.id, receipt: t.receipt.clone() }).unwrap(),
+        RecallResult::Recalled { state: TaskState::Claimed, .. }
+    ));
     // a send without `existing` is not told anything new
     let mut plain = other.clone();
     plain.existing = None;

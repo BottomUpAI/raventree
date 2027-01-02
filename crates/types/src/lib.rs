@@ -552,6 +552,25 @@ pub enum ReadyResult {
     BadSecret,
 }
 
+/// A task read back by the one who sent it (`recall`, asked with a `LookupReq`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RecallResult {
+    /// No such task, or not yours.
+    NotFound,
+    Recalled {
+        state: TaskState,
+        data: Payload,
+        attempts: u32,
+        /// What a finished task was finished with.
+        #[serde(default)]
+        finished_with: Option<Payload>,
+        /// The task an expired task's notice became.
+        #[serde(default)]
+        notice: Option<TaskId>,
+    },
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum LookupResult {
