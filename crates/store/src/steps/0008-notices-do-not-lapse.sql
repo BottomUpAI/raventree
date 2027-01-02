@@ -19,18 +19,26 @@
 -- `0008-undo.sql` puts the old `expire` back: new notices have an end again. Notices already made keep having none.
 
 alter table raventree.task drop constraint if exists lifetime;
+-- constraints:begin
 --m:lifetime-8
 alter table raventree.task add constraint lifetime check (case kind
     when 'dead' then expires_at = 'infinity'
     when 'notice' then expires_at = 'infinity' or (expires_at > not_before and expires_at - not_before <= interval '1 hour')
     else expires_at > not_before and expires_at - not_before <= interval '1 hour' end);
 --/m
+-- constraints:end
 
 -- the notices that are live and have an end lose it. A live task may change only its attempt and lease, so the rule that says so is switched off for this one
 -- statement, in this transaction (it is the store's own step, never a client's).
-alter table raventree.task disable trigger task_update;
-update raventree.task set expires_at = 'infinity' where kind = 'notice' and expires_at < 'infinity';
-alter table raventree.task enable trigger task_update;
+do $$ begin
+  if exists (select 1 from pg_trigger where tgrelid = 'raventree.task'::regclass and tgname = 'task_update') then
+    alter table raventree.task disable trigger task_update;
+    update raventree.task set expires_at = 'infinity' where kind = 'notice' and expires_at < 'infinity';
+    alter table raventree.task enable trigger task_update;
+  else
+    update raventree.task set expires_at = 'infinity' where kind = 'notice' and expires_at < 'infinity';
+  end if;
+end $$;
 
 create or replace function raventree.expire(p_limit int) returns jsonb language plpgsql as $$
 declare

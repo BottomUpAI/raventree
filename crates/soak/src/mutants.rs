@@ -94,10 +94,13 @@ pub fn apply(schema: &str, names: &[&str], strip_constraints: bool) -> Result<St
         s.replace_range(i..j + 5, m.replacement);
     }
     if strip_constraints {
-        let i = s.find("-- constraints:begin").ok_or("no constraints block")?;
-        let end = "-- constraints:end\n";
-        let j = s.find(end).ok_or("unterminated constraints block")? + end.len();
-        s.replace_range(i..j, "");
+        // every block: the first is the schema's, a later step may add one of its own
+        s.find("-- constraints:begin").ok_or("no constraints block")?;
+        while let Some(i) = s.find("-- constraints:begin") {
+            let end = "-- constraints:end\n";
+            let j = i + s[i..].find(end).ok_or("unterminated constraints block")? + end.len();
+            s.replace_range(i..j, "");
+        }
     }
     Ok(s)
 }
