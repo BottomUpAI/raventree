@@ -63,10 +63,14 @@ Work longer than an hour is the same pattern: one task starts it, and others che
 3. Every task ends exactly once: finished or expired.
 4. An answer from a lease that has ended is refused.
 5. **A lease never outlasts its task.** The `leased_until` that claim and renew return is the earlier of the lease asked for and the task's `expires_at`. A worker may rely on it: the time it is given is the time it really has, and when it runs out because the task ended, the task is expired, not put back in the queue. (A dead letter has no end, so its lease is as asked.)
-6. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire, and a person is told.
+6. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire.
+7. **Not yet true:** a person is told of a dead letter. Nothing in this repository does that yet. A dead letter waits at its address (`…dead`) until someone issues that address a secret and looks; until a watcher is built, do not repeat the claim that a message "comes home" to a person.
 
 ## What it does not promise
 
+- That a claim is safe to repeat. If a claim's answer is lost, the task is held by a worker that never saw it until the lease runs out. Claim for a few seconds, save, then renew.
+- That an expiry notice says more than which task expired. It carries the task's id, its address and the number of attempts; the sender reads the task back with Recall.
+- That a renew or finish answered `Late` says why. The lease ended, another attempt holds the task, or the task is over: ask Look up afterwards.
 - That work runs only once. A worker can die after acting and before finishing, so side effects must be idempotent.
 - That work was done well. A sender who cares gives the worker a verifier's address instead of its own.
 - That tasks arrive in order.

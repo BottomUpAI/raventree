@@ -2,10 +2,17 @@
 //! Raventree adds no HTTP stack to a build. Give it every copy of the service you know of; a call
 //! that fails to get an answer from one goes to the next.
 //!
-//! A call that got no answer may still have happened. Every operation is safe to repeat:
-//! send (same task, same id) says `AlreadyAccepted`; finish says `AlreadyFinished`; claim at
-//! worst takes a task whose lease then simply runs out. [`Client::send_until_answered`] does
-//! that repeating for sends.
+//! A call that got no answer may still have happened. Most operations are safe to repeat: send (same
+//! task, same id) says `AlreadyAccepted`; finish says `AlreadyFinished`; lookup, recall, peek and ready
+//! only look. [`Client::send_until_answered`] does that repeating for sends.
+//!
+//! **Claim is not safe to repeat blindly.** If the answer is lost, the task is held by a claim you never
+//! saw, and it comes back only when that lease runs out. So claim for a few seconds, save what you got,
+//! then renew for as long as the work needs. A renew or finish answered `Late` means the lease had
+//! already ended: the task may be another worker's now, so stop and `lookup` to see what became of it.
+//! A worker's side effects happen at least once: make them safe to repeat.
+//!
+//! A first task, end to end: `examples/first_task.rs`.
 
 use raventree_types::*;
 use serde::{de::DeserializeOwned, Serialize};

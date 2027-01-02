@@ -648,4 +648,4 @@ fn every_promise_in_the_protocol_has_a_check() {
 }
 
 /// Promise numbers that PROTOCOL.md makes and that nothing makes true yet, with why. Shrinks to nothing as they are built.
-const NOT_YET: &[(usize, &str)] = &[];
+const NOT_YET: &[(usize, &str)] = &[(7, "a person is told of a dead letter: nothing in this repository raises an alarm yet")];
