@@ -2,8 +2,8 @@
 --
 -- Until now a notice lived an hour like any task, and a notice nobody read in that hour expired too and became a dead letter. A dead letter names the
 -- notice and not the task it was about, and the notice has no receipt, so nobody could read back what had expired: the work was lost, in the sense that
--- nothing in the store would ever bring it up again. That made the hour the keeper may be away a hard limit. It is no longer: a notice waits at its address
--- until somebody finishes it, however long that takes. A keeper that sleeps for a day makes things late, never lost.
+-- nothing in the store would ever bring it up again. That made the hour a reader may be away a hard limit. It is no longer: a notice waits at its address
+-- until somebody finishes it, however long that takes. A reader that sleeps for a day makes things late, never lost.
 --
 -- What changes:
 --   * `expire` makes a notice whose `expires_at` is infinity (a dead letter's own: nothing makes it end). A notice is never made into a dead letter by ending.

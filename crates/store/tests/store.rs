@@ -347,7 +347,7 @@ fn a_notice_unread_for_an_hour_makes_one_dead_letter_that_names_it_and_the_notic
     let d = claimed(claim(&mut s, Address::DEAD_LETTER, &dead_key, 30));
     assert_eq!(d.expires_at, Expires::Never);
     let data = d.data.json();
-    // the shape the chat reads (`expired` is the notice, `address` where it waited, `attempts`), and the three fields that say what the notice was about
+    // the shape a letter of a lapsed notice had (`expired` is the notice, `address` where it waited, `attempts`), and the three fields that say what the notice was about
     assert_eq!(data["expired"], json!(notice.to_string()));
     assert_eq!(data["address"], json!(e.uuid().to_string()));
     assert_eq!(data["attempts"], json!(0));
@@ -378,7 +378,7 @@ fn a_notice_read_in_time_makes_no_dead_letter() {
 }
 
 #[test]
-fn two_services_expiring_at_once_make_one_dead_letter_each_notice() {
+fn two_services_expiring_at_once_make_one_dead_letter_each_notice_and_the_second_does_not_wait_for_the_first() {
     let db = Db::new();
     let mut s = db.store();
     let mut ids = vec![];
@@ -388,6 +388,16 @@ fn two_services_expiring_at_once_make_one_dead_letter_each_notice() {
     for n in &ids {
         age_notice(&db, *n, 120);
     }
+    // the first service's expiry is open (it has made its letters and not committed); a second, started meanwhile, skips the locked notices and is not held up
+    let mut first = db.sql();
+    first.batch_execute("begin").unwrap();
+    let made: serde_json::Value = first.query_one("select raventree.expire(100)", &[]).unwrap().get(0);
+    assert_eq!(made["count"], json!(5));
+    let started = std::time::Instant::now();
+    assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
+    assert!(started.elapsed() < Duration::from_secs(2), "the second expiry waited for the first: {:?}", started.elapsed());
+    first.batch_execute("commit").unwrap();
+    // and afterwards, from four services at once, nothing more
     let params = db.params.clone();
     let hs: Vec<_> = (0..4)
         .map(|_| {
@@ -403,8 +413,8 @@ fn two_services_expiring_at_once_make_one_dead_letter_each_notice() {
             })
         })
         .collect();
-    let made: u32 = hs.into_iter().map(|h| h.join().unwrap()).sum();
-    assert_eq!(made, 5, "each of five notices is made into one letter, by whichever service got to it");
+    let more: u32 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(more, 0);
     let mut c = db.sql();
     assert_eq!(count(&mut c, "task where kind = 'dead'"), 5);
     assert_eq!(count(&mut c, "notice_alarm where state = 'told'"), 5);
@@ -515,11 +525,12 @@ fn a_notice_made_before_step_eight_loses_its_end_at_the_step_and_does_not_lapse(
     let mut c = db.sql();
     let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_ne!(ends, vec!["infinity"], "step 7 gave the notice an hour");
+    // the notice has already waited three hours by the time the step is applied (its start and its end both moved back: the rule of step 7 is kept, and the end is in the past)
+    c.batch_execute("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '3 hours', expires_at = expires_at - interval '3 hours' where kind = 'notice'; set session_replication_role = origin;").unwrap();
     assert_eq!(upgrade(&db.params).unwrap(), vec![8]);
     let ends: Vec<String> = c.query("select expires_at::text from raventree.task where kind = 'notice'", &[]).unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(ends, vec!["infinity"]);
-    c.batch_execute("set session_replication_role = replica; update raventree.task set not_before = not_before - interval '3 hours' where kind = 'notice';").unwrap();
-    // (the hour it had already waited is three hours now: a person is told, once, and the notice stays)
+    // (the notice has waited three hours already: a person is told, once, and the notice stays)
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 1 });
     assert_eq!(s.expire(100).unwrap(), ExpireResult::Expired { count: 0 });
     assert_eq!(count(&mut c, "task where kind = 'dead'"), 1);
