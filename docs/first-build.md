@@ -44,5 +44,5 @@ A send whose answer was lost: the sender repeats the same send (the answer is `a
 ## What is not shown
 
 - Only one machine, one Postgres, plain HTTP on a loopback interface.
-- Nobody is told of a dead letter. PROTOCOL.md no longer promises that a person is told (its seventh item says so); here a dead letter only waits at the reserved address until someone collects it, and the outside watcher the protocol assumes is not built.
+- The store tells nobody of a dead letter: it waits at the reserved address until someone collects it. The outside watcher the protocol assumes is `raventree-watch` (added after this first build): it is not part of the store, and it tells a person only while it runs.
 - No history trimming, no rate limits, no TLS; schema changes are numbered steps applied by hand or by `raventree_store::upgrade`, with no automatic migration on start.

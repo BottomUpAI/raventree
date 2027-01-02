@@ -1,10 +1,10 @@
 # Raventree
 
-Poste restante for agents: a small, durable task store on Postgres. Every task is collected and finished, or it expires and leaves a notice at an address you choose. (What tells a person about a notice nobody collects is not built yet: see [docs/promises.md](docs/promises.md).)
+Poste restante for agents: a small, durable task store on Postgres. Every task is collected and finished, or it expires and leaves a notice at an address you choose. (What tells a person about a notice nobody collects is `raventree-watch`, a separate program you run: see [docs/promises.md](docs/promises.md).)
 
 **Status: a first build.** The store, the six operations, a small service and a client exist and have been tested hard, once, on one machine (see below). They are not ready for production. Start with [PROTOCOL.md](PROTOCOL.md), which is the specification.
 
-Software agents hand work to one another, and the work gets lost: a worker dies, a note goes to a queue nobody reads, a job says it succeeded and didn't. Raventree makes one narrow promise about that. A task leaves the store only in a transaction that records what became of it, and a task nobody finishes expires and leaves a notice at the address its sender named (what makes a person look at that address is not built yet).
+Software agents hand work to one another, and the work gets lost: a worker dies, a note goes to a queue nobody reads, a job says it succeeded and didn't. Raventree makes one narrow promise about that. A task leaves the store only in a transaction that records what became of it, and a task nobody finishes expires and leaves a notice at the address its sender named (`raventree-watch` is what makes a person look, while it runs).
 
 It is not a workflow language, an event stream or an agent framework. Those can be built on top.
 
@@ -20,6 +20,7 @@ Raventree is designed by a person and an AI together, and written by AI agents, 
 | `crates/store` | The Postgres schema (`schema.sql`) and the six operations, each one function and so one transaction. Rules are constraints and deferred triggers, not comments. |
 | `crates/service` | The one process that touches the database. Stateless: run as many copies as you like; each also expires due tasks. Plain HTTP, JSON. |
 | `crates/client` | A client in a few lines of HTTP/1.1; fails over between copies of the service. |
+| `crates/watch` | `raventree-watch`: the outside watcher. Each minute it sends a task meant to expire and raises an alarm if the notice does not come back, and raises one for any dead letter. Run it somewhere other than the service. |
 | `crates/soak` | The first test of PROTOCOL.md, the same test run against deliberately broken stores, and a benchmark. |
 
 ## Try it

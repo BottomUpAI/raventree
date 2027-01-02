@@ -64,7 +64,7 @@ Work longer than an hour is the same pattern: one task starts it, and others che
 4. An answer from a lease that has ended is refused.
 5. **A lease never outlasts its task.** The `leased_until` that claim and renew return is the earlier of the lease asked for and the task's `expires_at`. A worker may rely on it: the time it is given is the time it really has, and when it runs out because the task ended, the task is expired, not put back in the queue. (A dead letter has no end, so its lease is as asked.)
 6. An expiry notice is itself a task. If it expires too, it becomes a dead letter. Dead letters never expire.
-7. **Not yet true:** a person is told of a dead letter. Nothing in this repository does that yet. A dead letter waits at its address (`…dead`) until someone issues that address a secret and looks; until a watcher is built, do not repeat the claim that a message "comes home" to a person.
+7. **A person is told of a dead letter, and of expiry that has stopped, by the watcher and only while it runs.** Nothing in the store does this: a dead letter is a row that waits at its address (`…dead`) until someone issues that address a secret and looks. `raventree-watch` is that someone (`crates/watch`): every minute it sends a task meant to expire and raises an alarm if its notice does not come back, and raises one for any dead letter. It is a separate program: if it is not running, or its alarm command goes nowhere, no one is told.
 
 ## What it does not promise
 
@@ -79,7 +79,7 @@ Work longer than an hour is the same pattern: one task starts it, and others che
 
 - One Postgres, whose clock is the only clock.
 - Workers crash, stall, lie and answer twice.
-- A simple watcher runs somewhere else. Each minute it sends a task meant to expire, and raises an alarm if the notice doesn't come back.
+- A simple watcher runs somewhere else (`raventree-watch`). Each minute it sends a task meant to expire, and raises an alarm if the notice doesn't come back.
 
 ## Left to extensions
 

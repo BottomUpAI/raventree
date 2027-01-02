@@ -1,0 +1,18 @@
+[package]
+name = "raventree-watch"
+description = "The outside watcher PROTOCOL.md assumes: sends a task meant to expire each minute and raises an alarm if its notice does not come back, and raises one for a dead letter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+raventree-client.workspace = true
+raventree-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+raventree-store.workspace = true
+postgres = { version = "0.19", default-features = false }

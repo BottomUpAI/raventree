@@ -644,7 +644,8 @@ fn every_promise_in_the_protocol_has_a_check() {
         let covered =
             PROMISES.iter().any(|p| p.id == tag || (p.id.starts_with(&tag) && p.id[tag.len()..].chars().all(|c| c.is_ascii_lowercase())));
         let said_not_yet = NOT_YET.iter().any(|(m, _)| m == n);
-        if !covered && !said_not_yet {
+        let outside = OUTSIDE.iter().any(|(m, file, test)| m == n && file.contains(&format!("fn {test}")));
+        if !covered && !said_not_yet && !outside {
             uncovered.push(*n);
         }
     }
@@ -656,4 +657,12 @@ fn every_promise_in_the_protocol_has_a_check() {
 }
 
 /// Promise numbers that PROTOCOL.md makes and that nothing makes true yet, with why. Shrinks to nothing as they are built.
-const NOT_YET: &[(usize, &str)] = &[(7, "a person is told of a dead letter: nothing in this repository raises an alarm yet")];
+const NOT_YET: &[(usize, &str)] = &[];
+
+/// Promises made true outside the store, each with the test file that shows it (and fails it when it is broken). The test reads
+/// the file, so a promise cannot name a test that is not there.
+const OUTSIDE: &[(usize, &str, &str)] = &[(
+    7,
+    include_str!("../../watch/tests/watch.rs"),
+    "when_nothing_is_expiring_tasks_the_canary_does_not_come_back_and_it_is_said",
+)];

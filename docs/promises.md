@@ -2,7 +2,7 @@
 
 Every promise in [PROTOCOL.md](../PROTOCOL.md) ("What the store promises") has an entry in `crates/store/tests/promises.rs`: the promise in words, the type, constraint or function that makes it true, a check that passes on the real store, and one or more **breaks**. A break edits the store's SQL in the test (takes out the trigger, drops a condition, turns a `stable` function `volatile`) and the check must then fail. A promise whose check still passes when it is broken is a promise resting on hope, and the test fails.
 
-`every_promise_in_the_protocol_has_a_check` reads PROTOCOL.md's list and fails if an item has neither an entry nor a line in `NOT_YET`. So a promise cannot be added to the document without something that makes it true.
+`every_promise_in_the_protocol_has_a_check` reads PROTOCOL.md's list and fails if an item has no entry, no line in `NOT_YET` (promises made and not yet true) and no line in `OUTSIDE` (made true by a test elsewhere, whose file is read to find it). So a promise cannot be added to the document without something that makes it true.
 
 Run it: `cargo test -p raventree-store --test promises -- --nocapture` (it prints a `broken:` line for each break it caught).
 
@@ -14,7 +14,7 @@ Run it: `cargo test -p raventree-store --test promises -- --nocapture` (it print
 | 4. An answer from an ended lease is refused | attempt, lease and end compared in `finish`; `renew` only renews a running lease | each comparison removed |
 | 5. A lease never outlasts its task | `least(…, expires_at)` in claim and renew | each removed |
 | 6. An expiry notice is a task; a dead letter never expires | `expire` and `history_in`; the `lifetime` check | dead letters expiring; a notice sent to the wrong address |
-| 7. A person is told of a dead letter | **nothing. Not yet true** | listed in `NOT_YET` |
+| 7. A person is told of a dead letter, and of expiry that has stopped | `raventree-watch` (`crates/watch`), a separate program that must be running, with an alarm command that goes somewhere | `crates/watch/tests/watch.rs`: a store where nothing expires tasks (the canary does not come back), a dead letter, a wrong secret. Not shown: that the alarm command reaches a person |
 | Addresses: knowing one lets you send, not read | `_auth` | `_auth` always true |
 | Receipts: only the sender can look up or recall | `receipt_hash = sha256(receipt)` | each receipt comparison in `lookup` and `recall` removed |
 | Claim: never before the start, never after the end | `visible_at`, `expires_at > now()` | each removed |
@@ -35,4 +35,4 @@ Run it: `cargo test -p raventree-store --test promises -- --nocapture` (it print
 - **One clock.** Every time in the store is Postgres's `now()`. A clock that steps back is tested (everything becomes late and nothing early; no task is lost or held twice); a clock that steps forward expires tasks early. Neither is prevented.
 - **Side effects happen at least once.** A worker that dies after acting and before finishing has its task given to another.
 - **A claim is not safe to repeat.** Claim short, save, then renew.
-- **Nobody is told of a dead letter.** Until a watcher exists (see the seventh item of PROTOCOL's list), what Raventree delivers is a notice at an address; a person has to look.
+- **Nobody is told of a dead letter unless `raventree-watch` is running.** Someone has to run it, issue the dead-letter address a secret, and give it an alarm command that reaches a person. It watches from one place: if its own machine is down it says nothing.
