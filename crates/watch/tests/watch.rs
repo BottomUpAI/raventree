@@ -79,7 +79,7 @@ fn setup(db: &Db, expiring: bool) -> (StoreDoor, Config, Secret) {
     (StoreDoor { store, expiring }, cfg, dead)
 }
 
-/// A dead letter: a notice that expired too. Made as the soak and the store's tests make one.
+/// A dead letter: a notice that nobody read for an hour. Made as the store's tests make one.
 fn make_dead_letter(db: &Db, door: &mut StoreDoor) {
     let (a, k) = (Address::random(), Secret::random());
     door.store.issue(a, &k).unwrap();
@@ -96,8 +96,8 @@ fn make_dead_letter(db: &Db, door: &mut StoreDoor) {
     door.store.send(&t).unwrap();
     std::thread::sleep(Duration::from_millis(1300));
     door.store.expire(10).unwrap();
-    // its notice is a live task at `a`; let that expire too
-    db.sql().batch_execute("set session_replication_role = replica; update raventree.task set expires_at = now() where kind = 'notice'; set session_replication_role = origin;").unwrap();
+    // its notice is a live task at `a`; nobody reads it for two hours (a test may move its start back; the store never does): the store makes the dead letter
+    db.sql().batch_execute("set session_replication_role = replica; update raventree.task set not_before = now() - interval '2 hours' where kind = 'notice'; set session_replication_role = origin;").unwrap();
     door.store.expire(10).unwrap();
 }
 
