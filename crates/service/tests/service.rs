@@ -71,6 +71,7 @@ fn task(to: Address, expiry: Address, lifetime: u32) -> NewTask {
         expiry_address: expiry,
         data: Payload::new(json!({"hello": "world"})).unwrap(),
         receipt: Receipt::random(),
+        existing: None,
     }
 }
 
@@ -188,4 +189,77 @@ fn requests_that_could_be_read_two_ways_are_refused() {
         assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
         assert_eq!(answer.matches("HTTP/1.1").count(), 1, "one answer per connection: {answer}");
     }
+}
+
+// ---- peek, ready, wait, existing --------------------------------------------------------------------------------
+
+#[test]
+fn wait_returns_when_something_arrives_or_falls_due_and_not_before_the_time_is_up() {
+    let rig = Rig::start();
+    let slow = Client::new(vec![rig.addr.clone()], Duration::from_secs(30));
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let wait = |seconds: u32| WaitReq { address: a.address, secret: a.secret.clone(), seconds };
+    // nothing will come: it answers when the time is up, not at once and not much later
+    let t0 = std::time::Instant::now();
+    assert_eq!(slow.wait(&wait(1)).unwrap(), ReadyResult::Ready { ready: 0, next_at: None, next_in: None });
+    assert!(t0.elapsed() >= Duration::from_millis(900) && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    // something arrives while it waits: it answers within a moment, far inside the ten seconds
+    let sender = Client::new(vec![rig.addr.clone()], Duration::from_secs(5));
+    let (to, ex) = (a.address, e.address);
+    let th = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        sender.send(&task(to, ex, 30)).unwrap();
+    });
+    let t0 = std::time::Instant::now();
+    assert!(matches!(slow.wait(&wait(10)).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    assert!(t0.elapsed() < Duration::from_secs(3), "an arrival woke it after {:?}", t0.elapsed());
+    th.join().unwrap();
+    // it is there now: no waiting at all
+    let t0 = std::time::Instant::now();
+    assert!(matches!(slow.wait(&wait(10)).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    // a task that starts in two seconds: it answers when the task falls due
+    let (b, _) = (c.issue("test-admin-token", None).unwrap(), ());
+    let mut later = task(b.address, e.address, 30);
+    later.start = Start::In(Delay::new(2).unwrap());
+    c.send(&later).unwrap();
+    let t0 = std::time::Instant::now();
+    let w = WaitReq { address: b.address, secret: b.secret.clone(), seconds: 20 };
+    assert!(matches!(slow.wait(&w).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    assert!(t0.elapsed() >= Duration::from_millis(1500) && t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    // a wrong secret is answered at once; a silly time is refused
+    let bad = WaitReq { address: a.address, secret: Secret::random(), seconds: 20 };
+    let t0 = std::time::Instant::now();
+    assert_eq!(slow.wait(&bad).unwrap(), ReadyResult::BadSecret);
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(matches!(slow.wait(&wait(0)), Err(Error::Refused(m)) if m.starts_with("400")));
+    assert!(matches!(slow.wait(&wait(31)), Err(Error::Refused(m)) if m.starts_with("400")));
+}
+
+#[test]
+fn the_service_peeks_readies_and_answers_an_existing_send() {
+    let rig = Rig::start();
+    let c = rig.client();
+    let (a, e) = (c.issue("test-admin-token", None).unwrap(), c.issue("test-admin-token", None).unwrap());
+    let mut t = task(a.address, e.address, 30);
+    t.existing = Some(Existing::Return);
+    c.send(&t).unwrap();
+    let mut other = t.clone();
+    other.data = Payload::new(json!({"n": 2})).unwrap();
+    assert!(matches!(c.send(&other).unwrap(), SendResult::Exists { state: TaskState::Waiting, yours: true, .. }));
+    assert!(matches!(c.ready(&ReadyReq { address: a.address, secret: a.secret.clone() }).unwrap(), ReadyResult::Ready { ready: 1, .. }));
+    match c.peek(&PeekReq { address: a.address, secret: a.secret.clone(), limit: 10 }).unwrap() {
+        PeekResult::Tasks { tasks, total: 1 } => assert_eq!((tasks[0].id, tasks[0].attempt), (t.id, 0)),
+        other => panic!("{other:?}"),
+    }
+    // the look left it unclaimed
+    assert!(matches!(
+        c.claim(&ClaimReq { address: a.address, secret: a.secret.clone(), lease: Lease::new(30).unwrap() }).unwrap(),
+        ClaimResult::Claimed { .. }
+    ));
+    // a send without `existing` is not told anything new
+    let mut plain = other.clone();
+    plain.existing = None;
+    assert_eq!(c.send(&plain).unwrap(), SendResult::Refused { reason: SendRefusal::IdTaken });
 }

@@ -4,6 +4,9 @@
 //!     raventree-service --listen 127.0.0.1:8480 --db "host=... user=... dbname=..." \
 //!                       [--admin-token-file PATH] [--threads 16]
 //!
+//! `raventree-service --db "..." --install-or-upgrade` makes the schema in an empty database, or applies the steps an
+//! older one lacks, prints what it did, and exits; it starts no server and is safe to run twice.
+//!
 //! The admin token (a file, so it is not on the command line) is for `POST /v1/admin/issue` only.
 //! The service speaks plain HTTP, one request per connection: put it on a private network or behind
 //! a TLS proxy.
@@ -12,15 +15,16 @@
 //! connection reads and checks the whole request against a deadline, and only then hands the typed
 //! request to a small pool of threads that own database connections.
 
-use raventree_store::{Error as StoreError, Store};
+use raventree_store::{Error as StoreError, Listener, Store};
 use raventree_types::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -43,7 +47,15 @@ fn die(msg: &str) -> ! {
 }
 
 fn config() -> Config {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if std::env::args().skip(1).any(|a| a == "--install-or-upgrade") {
+        let db = std::env::args().skip_while(|a| a != "--db").nth(1).unwrap_or_else(|| die("--db is required"));
+        match raventree_store::install_or_upgrade(&db) {
+            Ok(done) => println!("raventree-service: schema steps applied: {done:?}"),
+            Err(e) => die(&e.to_string()),
+        }
+        std::process::exit(0);
+    }
     let (mut listen, mut db, mut token_file, mut threads) = (None, None, None, 16);
     while let Some(flag) = args.next() {
         let value = args.next().unwrap_or_else(|| die(&format!("{flag} needs a value")));
@@ -75,8 +87,21 @@ enum Job {
     Renew(RenewReq),
     Finish(FinishReq),
     Lookup(LookupReq),
+    Peek(PeekReq),
+    Ready(ReadyReq),
     Issue(IssueReq),
 }
+
+/// Who has been told something arrived: a count per address, and a bell. A waiter that sees its address's count
+/// change asks the store again. Only a hint; the waiter also gives up waiting after a few seconds and asks anyway.
+#[derive(Default)]
+struct Arrivals {
+    seen: Mutex<HashMap<String, u64>>,
+    bell: Condvar,
+}
+
+/// The longest a waiter sleeps without asking again, so a missed nudge (a dropped listener) costs this much and no more.
+const WAIT_RECHECK: Duration = Duration::from_secs(5);
 
 type Reply = (u16, String);
 
@@ -97,6 +122,9 @@ fn main() {
     }
     let db = cfg.db.clone();
     std::thread::spawn(move || expire_forever(&db));
+    let arrivals = Arc::new(Arrivals::default());
+    let (db, a) = (cfg.db.clone(), arrivals.clone());
+    std::thread::spawn(move || listen_forever(&db, &a));
     let live = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
@@ -104,9 +132,9 @@ fn main() {
             live.fetch_sub(1, Ordering::SeqCst);
             continue; // dropped: closed without an answer
         }
-        let (cfg, tx, live) = (cfg.clone(), tx.clone(), live.clone());
+        let (cfg, tx, live, arrivals) = (cfg.clone(), tx.clone(), live.clone(), arrivals.clone());
         std::thread::spawn(move || {
-            handle(conn, &cfg, &tx);
+            handle(conn, &cfg, &tx, &arrivals);
             live.fetch_sub(1, Ordering::SeqCst);
         });
     }
@@ -125,6 +153,8 @@ fn database_worker(rx: &Mutex<Receiver<Work>>, db: &str) {
             Job::Renew(q) => s.renew(&q).map(|a| json(&a)),
             Job::Finish(q) => s.finish(&q).map(|a| json(&a)),
             Job::Lookup(q) => s.lookup(&q).map(|a| json(&a)),
+            Job::Peek(q) => s.peek(&q).map(|a| json(&a)),
+            Job::Ready(q) => s.ready(&q).map(|a| json(&a)),
             Job::Issue(q) => {
                 let (address, secret) = (q.address.unwrap_or_else(Address::random), Secret::random());
                 s.issue(address, &secret).map(|_| json(&Issued { address, secret }))
@@ -165,6 +195,39 @@ fn expire_forever(db: &str) {
     }
 }
 
+/// Listen for arrivals and ring the bell. On (re)connecting, ring for everyone: a nudge may have been lost meanwhile.
+fn listen_forever(db: &str, arrivals: &Arrivals) {
+    loop {
+        match Listener::connect(db) {
+            Err(e) => {
+                eprintln!("raventree-service: listen: {e}");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Ok(mut l) => {
+                ring(arrivals, None);
+                loop {
+                    match l.arrivals(Duration::from_secs(30)) {
+                        Ok(who) => who.iter().for_each(|a| ring(arrivals, Some(a))),
+                        Err(e) => {
+                            eprintln!("raventree-service: listen: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ring(a: &Arrivals, address: Option<&str>) {
+    let mut seen = a.seen.lock().unwrap();
+    match address {
+        Some(addr) => *seen.entry(addr.to_string()).or_default() += 1,
+        None => seen.values_mut().for_each(|n| *n += 1),
+    }
+    a.bell.notify_all();
+}
+
 /// Run `f` on this thread's connection, connecting first if there is none. A connection that
 /// failed is dropped, so the next call starts clean.
 fn step<A>(store: &mut Option<Store>, db: &str, f: impl FnOnce(&mut Store) -> Result<A, StoreError>) -> Result<A, StoreError> {
@@ -187,11 +250,11 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn handle(mut conn: TcpStream, cfg: &Config, tx: &SyncSender<Work>) {
+fn handle(mut conn: TcpStream, cfg: &Config, tx: &SyncSender<Work>, arrivals: &Arrivals) {
     let _ = conn.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = conn.set_nodelay(true);
     let (code, body) = match read_request(&mut conn) {
-        Ok(req) => route(req, cfg, tx),
+        Ok(req) => route(req, cfg, tx, arrivals),
         Err((code, msg)) => (code, error_body(msg)),
     };
     let reason = match code {
@@ -271,7 +334,7 @@ fn read_request(conn: &mut TcpStream) -> Result<Request, (u16, &'static str)> {
     Ok(Request { method: method.to_string(), path: target.split('?').next().unwrap_or("").to_string(), bearer, body })
 }
 
-fn route(req: Request, cfg: &Config, tx: &SyncSender<Work>) -> Reply {
+fn route(req: Request, cfg: &Config, tx: &SyncSender<Work>, arrivals: &Arrivals) -> Reply {
     fn parse<Q: DeserializeOwned>(body: &[u8], make: fn(Q) -> Job) -> Result<Job, Reply> {
         // Everything the types forbid is refused here, before the database is asked.
         serde_json::from_slice(body).map(make).map_err(|e| (400, error_body(&e.to_string())))
@@ -283,6 +346,9 @@ fn route(req: Request, cfg: &Config, tx: &SyncSender<Work>) -> Reply {
         ("POST", "/v1/renew") => parse(&req.body, Job::Renew),
         ("POST", "/v1/finish") => parse(&req.body, Job::Finish),
         ("POST", "/v1/lookup") => parse(&req.body, Job::Lookup),
+        ("POST", "/v1/peek") => parse(&req.body, Job::Peek),
+        ("POST", "/v1/ready") => parse(&req.body, Job::Ready),
+        ("POST", "/v1/wait") => return wait(&req.body, tx, arrivals),
         ("POST", "/v1/admin/issue") => match (&cfg.admin_token, &req.bearer) {
             (Some(t), Some(given)) if same(t, given) => parse(&req.body, Job::Issue),
             _ => Err((403, error_body("admin token missing or wrong"))),
@@ -293,12 +359,50 @@ fn route(req: Request, cfg: &Config, tx: &SyncSender<Work>) -> Reply {
         Ok(j) => j,
         Err(reply) => return reply,
     };
+    ask(job, tx)
+}
+
+fn ask(job: Job, tx: &SyncSender<Work>) -> Reply {
     let (reply, wait) = sync_channel(1);
     if tx.try_send(Work { job, reply }).is_err() {
         return (503, error_body("busy; try again"));
     }
     wait.recv_timeout(Duration::from_secs(60))
         .unwrap_or((503, error_body("no answer from the store in time; the call may or may not have happened")))
+}
+
+/// `ready`, held back until something can be claimed, the time the store names for the next one, or the limit. This
+/// thread sleeps, not a database connection: each look is one short call through the pool.
+fn wait(body: &[u8], tx: &SyncSender<Work>, arrivals: &Arrivals) -> Reply {
+    let q: WaitReq = match serde_json::from_slice(body) {
+        Ok(q) => q,
+        Err(e) => return (400, error_body(&e.to_string())),
+    };
+    if !(1..=30).contains(&q.seconds) {
+        return (400, error_body("seconds must be 1 to 30"));
+    }
+    let key = q.address.uuid().to_string();
+    let end = Instant::now() + Duration::from_secs(q.seconds as u64);
+    loop {
+        // take the count before asking, so an arrival between the question and the sleep is not missed
+        let before = arrivals.seen.lock().unwrap().get(&key).copied().unwrap_or(0);
+        let (code, text) = ask(Job::Ready(ReadyReq { address: q.address, secret: q.secret.clone() }), tx);
+        let left = end.saturating_duration_since(Instant::now());
+        let next = match serde_json::from_str::<ReadyResult>(&text) {
+            Ok(ReadyResult::Ready { ready: 0, next_in, .. }) if code == 200 => next_in,
+            _ => return (code, text),
+        };
+        if left.is_zero() {
+            return (code, text);
+        }
+        let mut sleep = left.min(WAIT_RECHECK);
+        if let Some(gap) = next {
+            // the store's clock, not ours: only the length of the gap is used, never the time itself
+            sleep = sleep.min(Duration::from_micros(gap + 1000));
+        }
+        let seen = arrivals.seen.lock().unwrap();
+        let _ = arrivals.bell.wait_timeout_while(seen, sleep, |m| m.get(&key).copied().unwrap_or(0) == before);
+    }
 }
 
 /// Compare every byte, so the time taken does not say how much matched.
