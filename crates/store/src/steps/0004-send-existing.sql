@@ -44,7 +44,9 @@ create or replace function raventree.send(r jsonb) returns jsonb language plpgsq
 declare
   -- `existing` says what to do about a clash; it is not part of the task, so it is not part of what the store
   -- compares: the same task sent again is `already_accepted` whether or not either send asked.
+--m:send-existing-hashed
   v_ans jsonb := raventree._send_plain(r - 'existing');
+--/m
   v_old jsonb;
 begin
 --m:send-existing-4

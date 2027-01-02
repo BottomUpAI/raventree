@@ -124,14 +124,19 @@ fn sender(ctx: &Arc<Ctx>, indices: Vec<u64>, total: u64, t0: Instant, duration: 
             expiry_address: ctx.collector,
             data: Payload::empty(),
             receipt: Receipt::random(),
-            existing: None,
+            // one send in three asks for what exists, and a repeat after a lost answer flips that: it must still be the same send
+            existing: (mix(ctx.seed, id, 6) % 3 == 0).then_some(Existing::Return),
         };
         send_one(ctx, &t);
     }
 }
 
-fn send_one(ctx: &Ctx, t: &NewTask) {
+fn send_one(ctx: &Ctx, first_try: &NewTask) {
     let first = now();
+    // a repeat is the same task, asking for what exists the other way round from the first send
+    let mut again = first_try.clone();
+    again.existing = if first_try.existing.is_some() { None } else { Some(Existing::Return) };
+    let mut t = first_try;
     let patience = Duration::from_secs(120);
     if mix(ctx.seed, t.id, 3) % 100 < 12 {
         // The answer is lost: send once and look away. The sender knows only that it does not know.
@@ -159,6 +164,7 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
             }
         } else {
             ctx.with(|l| l.count("resent_after_lost_answer"));
+            t = &again;
         }
     }
     let answer = ctx.client.send_until_answered(t, patience);
@@ -192,7 +198,7 @@ fn send_one(ctx: &Ctx, t: &NewTask) {
         Ok(SendResult::Refused { reason: SendRefusal::AlreadyExpired }) => ctx.with(|l| l.count("send_refused_already_expired")),
         Ok(SendResult::Refused { reason }) => ctx.with(|l| l.violation(format!("{}: a send was refused: {reason:?}", t.id))),
         Ok(SendResult::Exists { .. }) => {
-            ctx.with(|l| l.violation(format!("{}: a send that did not ask for `existing` was told it exists", t.id)))
+            ctx.with(|l| l.violation(format!("{}: the same task sent again was told it exists instead of `already_accepted`", t.id)))
         }
         Err(e) => ctx.with(|l| l.violation(format!("{}: a send never got a definite answer: {e}", t.id))),
     }
