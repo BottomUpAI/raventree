@@ -555,18 +555,18 @@ const PROMISES: &[Promise] = &[
         check: notices_never_lapse,
         breaks: &[
             Break { name: "notices-have-an-end", function: "expire", from: "            now(), 'infinity',\n", to: "            now(), case t.kind when 'task' then now() + interval '1 hour' else 'infinity' end,\n", also: None },
-            Break { name: "notice-goes-to-the-wrong-address", function: "expire", from: "values (v_notice, t.expiry_address,", to: "values (v_notice, t.address,", also: None },
+            Break { name: "notice-goes-to-the-wrong-address", function: "expire", from: "values (v_notice, case t.kind when 'task' then t.expiry_address else t.address end, 'notice',", to: "values (v_notice, t.address, 'notice',", also: None },
         ],
     },
     Promise {
         id: "protocol:6b",
         says: "A notice that has waited an hour unfinished makes one dead letter, once, that names it and the task it was about; the notice stays.",
-        made_true_by: "`expire` (step 8) looks at the live notices older than an hour; `notice_alarm` (a primary key on the notice) lets a notice be made into a letter once.",
+        made_true_by: "`expire` (step 8) looks at the live notices older than an hour; `notice_alarm` (a primary key on the notice, `pending` until told) lets a notice be made into a letter once.",
         check: unread_notice_tells_once,
         breaks: &[
             Break { name: "alarm-never", function: "expire", from: "n.not_before <= now() - interval '1 hour'", to: "false", also: None },
             Break { name: "alarm-too-early", function: "expire", from: "n.not_before <= now() - interval '1 hour'", to: "n.not_before <= now() - interval '1 minute'", also: None },
-            Break { name: "alarm-twice", function: "expire", from: "and not exists (select 1 from raventree.notice_alarm a where a.notice = n.id)", to: "", also: Some(("if not found then continue; end if;", "")) },
+            Break { name: "alarm-twice", function: "expire", from: "where a.state = 'pending' and n.not_before <= now() - interval '1 hour'", to: "where n.not_before <= now() - interval '1 hour'", also: Some(("update raventree.notice_alarm set state = 'told', dead = v_dead, made_at = now() where notice = t.id;", "perform 1;")) },
         ],
     },
     Promise {
@@ -605,7 +605,7 @@ const PROMISES: &[Promise] = &[
         says: "A task lives more than zero and at most an hour after its start.",
         made_true_by: "The `lifetime` check on `task`, and `Lifetime` in the types.",
         check: one_hour,
-        breaks: &[Break { name: "lifetime-unchecked", function: "", from: "else expires_at > not_before and expires_at - not_before <= interval '1 hour' end);", to: "else true end);", also: None }],
+        breaks: &[Break { name: "lifetime-unchecked", function: "", from: "else expires_at > not_before and expires_at - not_before <= interval '1 hour' end) not valid;", to: "else true end) not valid;", also: None }],
     },
     Promise {
         id: "protocol:send",

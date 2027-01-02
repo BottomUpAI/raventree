@@ -6,23 +6,30 @@
 -- until somebody finishes it, however long that takes. A keeper that sleeps for a day makes things late, never lost.
 --
 -- What changes:
---   * `expire` makes a notice whose `expires_at` is infinity (a dead letter's own: nothing makes it end). A notice is never made into a dead letter
---     by ending.
+--   * `expire` makes a notice whose `expires_at` is infinity (a dead letter's own: nothing makes it end). A notice is never made into a dead letter by ending.
 --   * But the hour is not forgotten: the dead letter was also what told a person that a reader had stopped (PROTOCOL promise 7). So `expire` also looks at
---     the live notices: one that has waited an hour since it was made (`not_before`), unread or not finished, gets ONE dead letter, in the shape the old
---     one had (`expired` is the notice, `address` is where it waits, `attempts` is how often it was handed out), plus three more fields that name what
---     the notice was about: `task`, `task_address`, `task_attempts`. The notice stays where it is. `raventree.notice_alarm` is the note that the dead
---     letter was made (a notice is in it at most once), so that expiry, run twice or by two services, makes one.
+--     the live notices: one that has waited an hour since it was made (`not_before`), finished by nobody, gets ONE dead letter, in the shape the old one had
+--     (`expired` is the notice, `address` is where it waits, `attempts` is how often it was handed out), plus three fields that name what the notice was
+--     about: `task`, `task_address`, `task_attempts`. The notice stays where it is.
+--   * `raventree.notice_alarm` has a row for each notice that has not been told of yet (`pending`: made with the notice) and for each that has (`told`, with the
+--     letter's id), so that expiry, run twice or by two services at once, makes one letter for a notice. A pending row whose notice was finished is removed at
+--     the next expiry. So what each expiry looks at is the notices younger than an hour and not finished, and however many older ones wait (a reader away for a
+--     week), an idle pass costs the same.
 --   * The `lifetime` rule lets a notice have no end, and still lets one have a finite end (an hour at most), so that notices made before this step are legal.
---   * Notices that are live now and still have an end lose it (below), so they do not lapse into dead letters either.
--- Dead letters that already exist stay where they are; nothing here makes them readable. A notice that is finished afterwards leaves its dead letter
--- (and its row in `notice_alarm`) where they are: the person was told, and is told once.
+--     It is added NOT VALID: no row is looked at for it (every row that is there passes the old, stricter rule, so it passes the new), and it is enforced on every
+--     insert and update from now on.
+--   * Notices that are live now and still have an end lose it (below), so they do not lapse into dead letters either, and get a `pending` row.
+--   * A call of `expire` that is already running on the step-7 function when this commits can still make one notice that has an end. The new `expire` does not
+--     let it end: a notice whose end has come is made again as a notice with no end and the same data (so it names the same task), never a dead letter.
+-- Dead letters that already exist stay where they are; nothing here makes them readable. A notice that is finished after its letter was made leaves the letter
+-- (and its row) where they are: the person was told, and is told once.
 --
 -- A lease is cut at the task's end: with no end it is as long as asked, as for a dead letter (step 2). `peek` and `ready` already count a task whose end
 -- is infinity (`expires_at > now()`). The index on ends leaves infinity out, so notices cost it nothing.
 --
 -- Safe to run on a live database in one transaction (`psql -1 -v ON_ERROR_STOP=1 -f`, or `raventree_store::upgrade`), and safe to run twice. It takes a lock on
--- `task` for the length of two statements; the upgrade gives up after three seconds if it cannot get it, and changes nothing.
+-- `task` for the length of four statements (the rule, the notices that lose their end, the backfill of `notice_alarm`); the upgrade gives up after three seconds
+-- if it cannot get the lock, and changes nothing. Once it has the lock it holds it for the time the scan of `task` for notices takes (measured in the runbook).
 -- `0008-undo.sql` puts the old `expire` back: new notices have an end again. Notices already made keep having none, and are no longer looked at.
 
 alter table raventree.task drop constraint if exists lifetime;
@@ -31,7 +38,7 @@ alter table raventree.task drop constraint if exists lifetime;
 alter table raventree.task add constraint lifetime check (case kind
     when 'dead' then expires_at = 'infinity'
     when 'notice' then expires_at = 'infinity' or (expires_at > not_before and expires_at - not_before <= interval '1 hour')
-    else expires_at > not_before and expires_at - not_before <= interval '1 hour' end);
+    else expires_at > not_before and expires_at - not_before <= interval '1 hour' end) not valid;
 --/m
 -- constraints:end
 
@@ -47,15 +54,17 @@ do $$ begin
   end if;
 end $$;
 
--- One row for each notice that was made into a dead letter: the notice, and the letter. Kept (not removed when the notice ends) so that a letter is never
--- made twice for one notice.
+-- One row for each notice that is waiting to be told of (`pending`) or was (`told`, with the letter's id). Kept when the notice ends, if it was told of, so that a
+-- letter is never made twice for one notice (also after an undo and this step again).
 create table if not exists raventree.notice_alarm (
   notice  uuid primary key,
-  dead    uuid not null unique,
-  made_at timestamptz not null default now()
+  state   text not null default 'pending' check (state in ('pending', 'told')),
+  dead    uuid unique,
+  made_at timestamptz,
+  check ((state = 'told') = (dead is not null))
 );
--- the live notices by age (few rows: only notices are in it)
-create index if not exists task_notice_age on raventree.task (not_before) where kind = 'notice';
+create index if not exists notice_alarm_pending on raventree.notice_alarm (notice) where state = 'pending';
+insert into raventree.notice_alarm (notice) select id from raventree.task where kind = 'notice' on conflict do nothing;
 
 create or replace function raventree.expire(p_limit int) returns jsonb language plpgsql as $$
 declare
@@ -79,30 +88,34 @@ begin
             t.receipt_hash, t.request_hash, t.attempt, now(), 'expired', v_notice);
 --/m
 --m:expire-notice-8
+    -- a task leaves a notice at its expiry address; a notice with an end (made by a call that began before this step) leaves a notice with none, that names the
+    -- same task, where it waited
     insert into raventree.task (id, address, kind, not_before, expires_at, expiry_address, data)
-    values (v_notice, t.expiry_address,
-            case t.kind when 'task' then 'notice' else 'dead' end::raventree.kind,
+    values (v_notice, case t.kind when 'task' then t.expiry_address else t.address end, 'notice',
             now(), 'infinity',
             '00000000-0000-0000-0000-00000000dead',
-            jsonb_build_object('expired', t.id, 'address', t.address, 'attempts', t.attempt));
+            case t.kind when 'task' then jsonb_build_object('expired', t.id, 'address', t.address, 'attempts', t.attempt) else t.data end);
 --/m
+    insert into raventree.notice_alarm (notice) values (v_notice) on conflict do nothing;
     v_n := v_n + 1;
   end loop;
+
+  -- A notice that was finished no longer waits to be told of.
+  delete from raventree.notice_alarm a
+   where a.state = 'pending' and not exists (select 1 from raventree.task n where n.id = a.notice);
 
   -- A notice that has waited an hour tells a person, once. The notice is not touched: it stays for its reader.
   for t in
 --m:alarm-due-8
-    select n.* from raventree.task n
-     where n.kind = 'notice' and n.not_before <= now() - interval '1 hour'
-       and not exists (select 1 from raventree.notice_alarm a where a.notice = n.id)
+    select n.* from raventree.notice_alarm a join raventree.task n on n.id = a.notice
+     where a.state = 'pending' and n.not_before <= now() - interval '1 hour'
      order by n.not_before limit p_limit
 --/m
-    for update of n skip locked
+    for update of a, n skip locked
   loop
     v_dead := gen_random_uuid();
 --m:alarm-once-8
-    insert into raventree.notice_alarm (notice, dead) values (t.id, v_dead) on conflict do nothing;
-    if not found then continue; end if;
+    update raventree.notice_alarm set state = 'told', dead = v_dead, made_at = now() where notice = t.id;
 --/m
 --m:alarm-letter-8
     insert into raventree.task (id, address, kind, not_before, expires_at, expiry_address, data)

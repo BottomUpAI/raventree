@@ -2,8 +2,7 @@
 -- dead letter while it waits).
 -- The `lifetime` rule stays as step 8 made it (a notice may have no end): notices already made, live now, keep having none and nothing is changed in any row;
 -- the old `expire` does not look at them, so they are never made into dead letters and no alarm is made for them any more (read them with `peek`). The table
--- `notice_alarm` stays with its rows (it says which notices a person was told of, so that applying step 8 again does not tell them twice); its index on live
--- notices goes. Run in one transaction (`psql -1 -v ON_ERROR_STOP=1 -f`); `schema_step` stays, minus row 8. Safe to run twice.
+-- `notice_alarm` stays with its rows (it says which notices a person was told of, so that applying step 8 again does not tell them twice); its index of the pending ones goes. Run in one transaction (`psql -1 -v ON_ERROR_STOP=1 -f`); `schema_step` stays, minus row 8. Safe to run twice.
 
 create or replace function raventree.expire(p_limit int) returns jsonb language plpgsql as $$
 declare
@@ -32,6 +31,6 @@ begin
   return jsonb_build_object('result', 'expired', 'count', v_n);
 end $$;
 
-drop index if exists raventree.task_notice_age;
+drop index if exists raventree.notice_alarm_pending;
 
 delete from raventree.schema_step where n = 8;
